@@ -1,0 +1,58 @@
+{
+  "name": "mutucode",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Visual DAG multi-agent coding & debate workbench orchestrating 17 local AI coding CLIs and APIs.",
+  "homepage": "https://github.com/NeoHotaru/mutucode#readme",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/NeoHotaru/mutucode.git"
+  },
+  "bugs": {
+    "url": "https://github.com/NeoHotaru/mutucode/issues"
+  },
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "dev:server": "tsx server/src/index.ts",
+    "dev:server:watch": "tsx watch server/src/index.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "build": "vite build --config web/vite.config.ts",
+    "build:web": "vite build --config web/vite.config.ts",
+    "start": "tsx server/src/index.ts",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@lobehub/icons-static-svg": "^1.107.0",
+    "@radix-ui/react-popover": "^1.3.1",
+    "@radix-ui/react-switch": "^1.3.1",
+    "@radix-ui/react-tooltip": "^1.4.1",
+    "@tailwindcss/vite": "^4.3.5",
+    "@xyflow/react": "^12.4.4",
+    "clsx": "^2.1.1",
+    "cors": "^2.8.5",
+    "express": "^5.1.0",
+    "lucide-react": "^0.475.0",
+    "marked": "^15.0.12",
+    "react": "^19.0.0",
+    "react-dom": "^19.0.0",
+    "tailwind-merge": "^3.7.3",
+    "tailwindcss": "^4.3.5",
+    "ws": "^8.18.1"
+  },
+  "devDependencies": {
+    "@types/cors": "^2.8.17",
+    "@types/express": "^5.0.1",
+    "@types/node": "^22.13.4",
+    "@types/react": "^19.0.6",
+    "@types/react-dom": "^19.0.3",
+    "@types/ws": "^8.18.0",
+    "@vitejs/plugin-react": "^4.3.4",
+    "tsx": "^4.19.3",
+    "typescript": "^5.7.3",
+    "vite": "^6.1.1",
+    "vitest": "^3.0.6"
+  }
+}

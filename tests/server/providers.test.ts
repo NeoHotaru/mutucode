@@ -1,0 +1,379 @@
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import { ALL_PROVIDER_IDS, type ToolActivity } from '../../shared/types';
+import { runAcpTurn } from '../../server/src/drivers/acp';
+import { probeOpenAiModels, runDeepSeekTurn } from '../../server/src/drivers/deepseek';
+import { formatDiagnosticMarkdown, getProviderDiagnostic, scrubSecrets } from '../../server/src/drivers/diagnostics';
+import { getProviderCatalog, providerCommand } from '../../server/src/drivers/index';
+import { AgentOutput } from '../../server/src/drivers/output';
+import { setProviderApiConfig } from '../../server/src/drivers/secrets';
+import { getProviderSetupCoverage } from '../../server/src/drivers/setup';
+
+describe('17-Provider Contract & Protocol Suite', () => {
+  const cleanups: Array<() => Promise<void>> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()!();
+    }
+  });
+
+  it('covers all 17 providers in catalog, setup recipes, and providerCommand() across all permission modes', () => {
+    const catalog = getProviderCatalog();
+    expect(catalog).toHaveLength(ALL_PROVIDER_IDS.length);
+    expect(new Set(catalog.map((c) => c.id))).toEqual(new Set(ALL_PROVIDER_IDS));
+
+    const hugePrompt = 'X'.repeat(10_000);
+    for (const spec of catalog) {
+      expect(spec.models.length).toBeGreaterThan(0);
+      expect(spec.displayName.trim()).not.toBe('');
+      const cov = getProviderSetupCoverage(spec.id);
+      if (spec.protocol === 'api') {
+        expect(cov.hasInstall).toBe(false);
+        expect(cov.hasLogin).toBe(false);
+      } else {
+        expect(cov.hasInstall).toBe(true);
+        expect(cov.hasLogin).toBe(true);
+      }
+
+      for (const perm of ['plan', 'workspace', 'full'] as const) {
+        const cmd = providerCommand({
+          member: {
+            id: `m-${spec.id}`,
+            provider: spec.id,
+            model: spec.models[0][0],
+            effort: spec.defaultEffort || undefined,
+            label: spec.displayName,
+            sessionId: 'sess-123',
+          },
+          cwd: process.cwd(),
+          prompt: hugePrompt,
+          permissionMode: perm,
+        });
+        expect(Array.isArray(cmd.args)).toBe(true);
+        expect(cmd.args.every((a) => typeof a === 'string')).toBe(true);
+        // Long prompts (>8KB) must never overflow Windows command line args
+        expect(cmd.args.every((a) => a.length < 2_000)).toBe(true);
+      }
+    }
+
+    // Regression checks for audited CLI specs
+    const qwenCmd = providerCommand({
+      member: { id: 'q1', provider: 'qwen', model: 'qwen3-coder-plus', label: 'Qwen' },
+      cwd: process.cwd(),
+      prompt: 'Inspect repo',
+      permissionMode: 'workspace',
+    });
+    expect(qwenCmd.args).toContain('--output-format');
+    expect(qwenCmd.args).toContain('stream-json');
+    expect(qwenCmd.args).not.toContain('-p');
+    expect(qwenCmd.stdin).toBe('Inspect repo');
+
+    const devinCov = getProviderSetupCoverage('devin');
+    const kimiCov = getProviderSetupCoverage('kimi');
+    expect(devinCov.loginMode).toBe('direct');
+    expect(kimiCov.loginMode).toBe('direct');
+  });
+
+  it('executes full universal ACP JSON-RPC 2.0 lifecycle (covers devin, kiro, copilot, kimi, goose, auggie, kilo)', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-acp-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+
+    // Real child-process ACP agent simulator written in JS and executed via process.execPath
+    const fakeAcpScript = join(dir, 'fake-acp.mjs');
+    await writeFile(
+      fakeAcpScript,
+      `
+import { createInterface } from 'node:readline';
+const rl = createInterface({ input: process.stdin });
+const send = (obj) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...obj }) + '\\n');
+let setModelCalls = [];
+let setModeCalls = [];
+let loadedSession = null;
+let pendingPermResolve = null;
+
+rl.on('line', async (line) => {
+  const msg = JSON.parse(line);
+  if (msg.id !== undefined && !msg.method) {
+    if (pendingPermResolve) {
+      const r = pendingPermResolve;
+      pendingPermResolve = null;
+      r(msg.result);
+    }
+    return;
+  }
+  if (msg.method === 'initialize') {
+    send({ id: msg.id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true } } });
+    return;
+  }
+  if (msg.method === 'session/new') {
+    send({ id: msg.id, result: { sessionId: 'acp-sess-1' } });
+    return;
+  }
+  if (msg.method === 'session/load') {
+    loadedSession = msg.params.sessionId;
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/set_model') {
+    setModelCalls.push(msg.params.modelId);
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/set_mode') {
+    setModeCalls.push(msg.params.modeId);
+    send({ id: msg.id, result: {} });
+    return;
+  }
+  if (msg.method === 'session/prompt') {
+    const text = msg.params.prompt?.[0]?.text ?? '';
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning changes...' } } } });
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', kind: 'edit', title: 'Edit app.ts', status: 'running', locations: [{ path: 'src/app.ts' }] } } });
+    // Request edit permission from NodeMesh client
+    const permOutcome = await new Promise((resolve) => {
+      pendingPermResolve = resolve;
+      send({
+        id: 900,
+        method: 'session/request_permission',
+        params: {
+          toolCall: { kind: 'edit', title: 'Edit app.ts' },
+          options: [
+            { optionId: 'allow-1', kind: 'allow_once' },
+            { optionId: 'reject-1', kind: 'reject_once' },
+          ],
+        },
+      });
+    });
+    const chosen = permOutcome?.outcome?.optionId ?? 'none';
+    send({ method: 'session/update', params: { update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: chosen === 'allow-1' ? 'completed' : 'failed' } } });
+    // Test array-style ACP content chunks as well as object-style
+    send({
+      method: 'session/update',
+      params: {
+        update: {
+          sessionUpdate: 'agent_message_chunk',
+          content: [{ type: 'text', text: \`perm=\${chosen}|models=\${setModelCalls.join(',')}|modes=\${setModeCalls.join(',')}|loaded=\${loadedSession ?? 'new'}|prompt=\${text}\` }],
+        },
+      },
+    });
+    send({ id: msg.id, result: { stopReason: 'end_turn' } });
+  }
+});
+`,
+      'utf8',
+    );
+
+    // 1. Plan mode: must REJECT edit permission, send session/set_mode('plan'), skip 'default' model
+    let out1 = '';
+    const acts1: ToolActivity[] = [];
+    const res1 = await runAcpTurn(process.execPath, [fakeAcpScript], {
+      member: { id: 'm1', provider: 'devin', model: 'default', label: 'Devin' },
+      cwd: dir,
+      prompt: 'Audit only',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: (d) => { out1 += d; },
+      onActivity: (a) => { acts1.push(a); },
+    });
+    expect(res1.sessionId).toBe('acp-sess-1');
+    expect(out1).toContain('perm=reject-1');
+    expect(out1).toContain('models=|'); // 'default' skipped cleanly
+    expect(out1).toContain('modes=plan');
+    expect(out1).toContain('loaded=new');
+    expect(acts1.some((a) => a.kind === 'thinking')).toBe(true);
+    expect(acts1.some((a) => a.kind === 'edit' && a.filePath === 'src/app.ts')).toBe(true);
+
+    // 2. Workspace mode with session resume & concrete model: must ALLOW edit and call session/load + session/set_model
+    let out2 = '';
+    const res2 = await runAcpTurn(process.execPath, [fakeAcpScript], {
+      member: { id: 'm1', provider: 'kiro', model: 'claude-sonnet-4.5', label: 'Kiro', sessionId: 'acp-sess-1' },
+      cwd: dir,
+      prompt: 'Apply fix',
+      permissionMode: 'workspace',
+      signal: new AbortController().signal,
+      onDelta: (d) => { out2 += d; },
+    });
+    expect(res2.sessionId).toBe('acp-sess-1');
+    expect(out2).toContain('perm=allow-1');
+    expect(out2).toContain('models=claude-sonnet-4.5');
+    expect(out2).toContain('loaded=acp-sess-1');
+  });
+
+  it('executes DeepSeek native API driver with reasoning_effort, thinking toggle, SSE streaming, and tool loop', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-ds-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, 'hello.txt'), 'secret-answer-42', 'utf8');
+
+    const receivedBodies: Array<Record<string, unknown>> = [];
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      if (req.url?.endsWith('/models')) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ data: [{ id: 'deepseek-flash' }, { id: 'deepseek-v4-pro' }] }));
+        return;
+      }
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        receivedBodies.push(body);
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        const messages = body.messages as Array<Record<string, unknown>>;
+        const hasToolReply = messages.some((m) => m.role === 'tool');
+        if (!hasToolReply && body.reasoning_effort === 'max') {
+          // Turn 1: emit reasoning_content + tool_call to read hello.txt
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'Let me read hello.txt.' } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { tool_calls: [{ index: 0, id: 'call_1', function: { name: 'read_file', arguments: '{"path":"hello.txt"}' } }] } }] })}\n\n`);
+          res.write('data: [DONE]\n\n');
+          res.end();
+          return;
+        }
+        const toolMsg = messages.find((m) => m.role === 'tool');
+        const reply = toolMsg ? `Found: ${String(toolMsg.content)}` : 'Fast non-thinking answer';
+        res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: reply } }] })}\n\n`);
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const addr = server.address();
+    const port = typeof addr === 'object' && addr ? addr.port : 0;
+    const baseUrl = `http://127.0.0.1:${port}`;
+
+    // 1. Live /models probe attaches official 4-tier reasoning efforts
+    const models = await probeOpenAiModels(baseUrl, 'sk-test-key');
+    expect(models.map((m) => m.id)).toEqual(['deepseek-flash', 'deepseek-v4-pro']);
+    expect(models[0].efforts).toEqual(['none', 'low', 'high', 'max']);
+    expect(models[0].defaultEffort).toBe('high');
+
+    // Temporarily point provider_secrets to mock baseUrl in an isolated data dir
+    const prevDataDir = process.env.NODEMESH_DATA_DIR;
+    process.env.NODEMESH_DATA_DIR = dir;
+    cleanups.push(async () => {
+      if (prevDataDir === undefined) delete process.env.NODEMESH_DATA_DIR;
+      else process.env.NODEMESH_DATA_DIR = prevDataDir;
+    });
+    setProviderApiConfig('deepseek', { apiKey: 'sk-test-key', baseUrl });
+
+    // 2. effort='max' sends thinking.enabled + reasoning_effort='max', runs read_file tool, echoes reasoning_content back
+    let streamed = '';
+    const acts: ToolActivity[] = [];
+    const r1 = await runDeepSeekTurn({
+      member: { id: 'ds1', provider: 'deepseek', model: 'deepseek-v4-pro', effort: 'max', label: 'DeepSeek' },
+      cwd: dir,
+      prompt: 'Read hello.txt',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: (d) => { streamed += d; },
+      onActivity: (a) => { acts.push(a); },
+    });
+    expect(r1.output).toContain('secret-answer-42');
+    expect(streamed).toContain('secret-answer-42');
+    expect(receivedBodies[0].thinking).toEqual({ type: 'enabled' });
+    expect(receivedBodies[0].reasoning_effort).toBe('max');
+    // Round 2 assistant history MUST include reasoning_content per DeepSeek API requirement
+    const round2Messages = receivedBodies[1].messages as Array<Record<string, unknown>>;
+    const assistantMsg = round2Messages.find((m) => m.role === 'assistant');
+    expect(assistantMsg?.reasoning_content).toBe('Let me read hello.txt.');
+    expect(acts.some((a) => a.kind === 'thinking')).toBe(true);
+    expect(acts.some((a) => a.kind === 'read' && a.filePath === 'hello.txt')).toBe(true);
+
+    // 3. effort='none' sends thinking.disabled and omits reasoning_effort
+    let fastOut = '';
+    await runDeepSeekTurn({
+      member: { id: 'ds2', provider: 'deepseek', model: 'deepseek-flash', effort: 'none', label: 'DeepSeek Flash' },
+      cwd: dir,
+      prompt: 'Quick ping',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: (d) => { fastOut += d; },
+    });
+    expect(fastOut).toBe('Fast non-thinking answer');
+    expect(receivedBodies[2].thinking).toEqual({ type: 'disabled' });
+    expect(receivedBodies[2].reasoning_effort).toBeUndefined();
+  });
+
+  it('parses stream-json & jsonl output streams across claude, codex, gemini/qwen, amp, droid, and opencode', () => {
+    const cases: Array<{ provider: 'claude' | 'codex' | 'gemini' | 'qwen' | 'amp' | 'droid' | 'opencode'; lines: string[]; expectText: string }> = [
+      {
+        provider: 'claude',
+        lines: [
+          JSON.stringify({ type: 'system', subtype: 'init', session_id: 'cl-1' }),
+          JSON.stringify({ type: 'stream_event', event: { type: 'content_block_delta', delta: { type: 'text_delta', text: 'Hello Claude' } } }),
+        ],
+        expectText: 'Hello Claude',
+      },
+      {
+        provider: 'codex',
+        lines: [
+          JSON.stringify({ type: 'thread.started', thread_id: 'cx-1' }),
+          JSON.stringify({ type: 'item.completed', item: { id: 'i1', type: 'agent_message', text: 'Hello Codex' } }),
+        ],
+        expectText: 'Hello Codex',
+      },
+      {
+        provider: 'gemini',
+        lines: [
+          JSON.stringify({ type: 'init', session_id: 'gm-1' }),
+          JSON.stringify({ type: 'message', role: 'assistant', content: 'Hello Gemini', delta: true }),
+        ],
+        expectText: 'Hello Gemini',
+      },
+      {
+        provider: 'qwen',
+        lines: [
+          JSON.stringify({ type: 'message', role: 'assistant', content: 'Hello Qwen', delta: true }),
+        ],
+        expectText: 'Hello Qwen',
+      },
+      {
+        provider: 'amp',
+        lines: [
+          JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'Hello Amp' }] } }),
+        ],
+        expectText: 'Hello Amp',
+      },
+      {
+        provider: 'droid',
+        lines: [
+          JSON.stringify({ type: 'message', role: 'assistant', text: 'Hello Droid' }),
+        ],
+        expectText: 'Hello Droid',
+      },
+      {
+        provider: 'opencode',
+        lines: [
+          JSON.stringify({ type: 'text', sessionID: 'oc-1', part: { type: 'text', text: 'Hello OpenCode' } }),
+        ],
+        expectText: 'Hello OpenCode',
+      },
+    ];
+
+    for (const tc of cases) {
+      let received = '';
+      const parser = new AgentOutput(tc.provider, (d) => { received += d; });
+      for (const line of tc.lines) parser.line(line);
+      expect(received || parser.finalOutput || '').toContain(tc.expectText);
+    }
+  });
+
+  it('scrubs secrets and records reproducible diagnostic snapshots for provider runs', () => {
+    const raw = 'Authorization: Bearer secret_token_123456789 key=sk-live9876543210abc ghp_abcdefghij123456';
+    const clean = scrubSecrets(raw);
+    expect(clean).not.toContain('secret_token_123456789');
+    expect(clean).not.toContain('sk-live9876543210abc');
+    expect(clean).not.toContain('ghp_abcdefghij123456');
+    expect(clean).toContain('***REDACTED***');
+
+    // DeepSeek test above recorded a real diagnostic snapshot
+    const dsDiag = getProviderDiagnostic('deepseek');
+    expect(dsDiag).not.toBeNull();
+    const md = formatDiagnosticMarkdown(dsDiag!);
+    expect(md).toContain('### MutuCode Provider Diagnostic Report');
+    expect(md).toContain('`deepseek`');
+  });
+});
