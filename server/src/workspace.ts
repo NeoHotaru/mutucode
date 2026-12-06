@@ -596,7 +596,7 @@ export function resolveSafeImagePath(
     try {
       realRoots.push(realpathSync.native(resolve(r)));
     } catch {
-      realRoots.push(resolve(r));
+      // Non-existent root cannot contain an existing file; skipping avoids unresolved casing mismatches on Windows.
     }
   }
 

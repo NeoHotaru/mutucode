@@ -129,6 +129,19 @@ export function PreviewPane({ canvas, node, expanded, onToggleExpand }: Props) {
     [histIdx, history],
   );
 
+  const isSelfOrigin = useMemo(() => {
+    if (!currentUrl) return true;
+    try {
+      const parsed = new URL(currentUrl);
+      if (parsed.origin === window.location.origin) return true;
+      const selfPort = window.location.port || (window.location.protocol === 'https:' ? '443' : '80');
+      const targetPort = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
+      return ['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) && targetPort === selfPort;
+    } catch {
+      return true;
+    }
+  }, [currentUrl]);
+
   // Probe local development servers; the browser loads external pages directly.
   useEffect(() => {
     setProbe(null);
@@ -408,7 +421,11 @@ export function PreviewPane({ canvas, node, expanded, onToggleExpand }: Props) {
                 ? 'rounded-xl border border-[var(--border-strong)] shadow-xl'
                 : 'w-full',
             )}
-            sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+            sandbox={
+              isSelfOrigin
+                ? 'allow-scripts allow-forms allow-popups allow-modals allow-downloads'
+                : 'allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads'
+            }
             referrerPolicy="no-referrer"
           />
         </div>

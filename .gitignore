@@ -19,6 +19,7 @@ npm-debug.log*
 pnpm-debug.log*
 .nodemesh/
 tests/server/.api-*/
+promo/
 
 # OS & editor files
 .DS_Store

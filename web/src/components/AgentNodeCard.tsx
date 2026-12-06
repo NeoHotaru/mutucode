@@ -2,12 +2,13 @@ import { createContext, memo, useContext, useEffect, useRef, useState } from 're
 import type { SyntheticEvent } from 'react';
 import { Handle, Position } from '@xyflow/react';
 import type { Node, NodeProps } from '@xyflow/react';
-import { Check, ChevronDown, Eye, GitBranch, Lock, Merge, Pencil, Play, Plus, ShieldAlert, Square, X } from 'lucide-react';
-import type { CanvasNodeData, DetectedProvider, NodeStatus, ProviderId } from '../../../shared/types';
+import { Check, ChevronDown, GitBranch, Lock, Merge, Pencil, Play, Plus, Square, X } from 'lucide-react';
+import type { CanvasNodeData, DetectedProvider, NodeStatus, PermissionMode, ProviderId } from '../../../shared/types';
 import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
 import { STATUS_KEY, formatElapsed, tail, useNow } from '../util';
 import { ModelPickerPopover } from './ModelPickerPopover';
+import { PermissionPicker } from './PermissionPicker';
 import { ProviderIcon, ProviderStack } from './ProviderIcon';
 import { currentSpeaker, formatEffort, isBlankNode, isCouncilNode, modelLabelFor } from './NodeBits';
 import type { ProviderMap } from './NodeBits';
@@ -35,6 +36,7 @@ export interface NodeCardActions {
   rename: (nodeId: string, title: string) => void;
   setModelPickerNodeId: (nodeId: string | null) => void;
   setNodeModel: (nodeId: string, pick: { provider: ProviderId; model: string; effort?: string }) => void;
+  setNodePermission: (nodeId: string, permissionMode: PermissionMode) => void;
   open: (nodeId: string) => void;
   run: (nodeId: string) => void;
   approve: (nodeId: string) => void;
@@ -435,16 +437,16 @@ function AgentNodeCardImpl({ data, selected }: NodeProps<MeshFlowNode>) {
                 <GitBranch size={10} />
               </span>
             )}
-            {n.permissionMode === 'plan' && (
-              <span title={t('permPlan')}>
-                <Eye size={10} />
-              </span>
-            )}
-            {n.permissionMode === 'full' && (
-              <span title={t('permFull')} className="text-[var(--warning)]">
-                <ShieldAlert size={10} />
-              </span>
-            )}
+            <div className="nodrag nopan" onPointerDown={stopProp} onClick={stopProp}>
+              <PermissionPicker
+                compact
+                placement="down"
+                value={n.permissionMode ?? 'workspace'}
+                disabled={live}
+                triggerTitle={t('permCardTip')}
+                onChange={(mode) => ctx.setNodePermission(n.id, mode)}
+              />
+            </div>
             {elapsed && <span className="tabular-nums">{elapsed}</span>}
           </div>
         </div>

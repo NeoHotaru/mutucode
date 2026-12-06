@@ -27,7 +27,7 @@ import type {
   XYPosition,
 } from '@xyflow/react';
 import { CheckCheck, ExternalLink, Globe, LayoutGrid, Lock, Maximize2, PackageCheck, PanelRight, Pencil, Play, Plus, Square, Trash2, Users, Zap } from 'lucide-react';
-import type { CanvasDocument, CanvasNodeData, DetectedProvider, ProviderId } from '../../../shared/types';
+import type { CanvasDocument, CanvasNodeData, DetectedProvider, PermissionMode, ProviderId } from '../../../shared/types';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
@@ -38,6 +38,7 @@ import { useToast } from './Toast';
 import { AgentNodeCard, NodeCardContext } from './AgentNodeCard';
 import type { MeshFlowNode, NodeCardActions, UpstreamProgress } from './AgentNodeCard';
 import { isBlankNode } from './NodeBits';
+import { PermissionPicker } from './PermissionPicker';
 import { PROVIDER_META, ProviderIcon } from './ProviderIcon';
 import { Button, IconButton } from './ui/button';
 
@@ -404,6 +405,18 @@ function Board({
     [cid, nodeById, providerMap, onCanvas, fail, t],
   );
 
+  const setNodePermission = useCallback(
+    async (nodeId: string, permissionMode: PermissionMode) => {
+      try {
+        const r = await api.updateNode(cid, nodeId, { permissionMode });
+        onCanvas(r.canvas);
+      } catch (err) {
+        fail(t('requestFailed'), err);
+      }
+    },
+    [cid, onCanvas, fail, t],
+  );
+
   const cardActions = useMemo<NodeCardActions>(
     () => ({
       providers: providerMap,
@@ -422,6 +435,7 @@ function Board({
       rename: (id, title) => void renameNode(id, title),
       setModelPickerNodeId,
       setNodeModel: (id, pick) => void setNodeModel(id, pick),
+      setNodePermission: (id, mode) => void setNodePermission(id, mode),
       open: onOpenNode,
       run: (id) => api.runNode(cid, id).catch((err) => fail(t('requestFailed'), err)),
       approve: (id) =>
@@ -443,6 +457,7 @@ function Board({
       modelPickerNodeId,
       renameNode,
       setNodeModel,
+      setNodePermission,
       onOpenNode,
       cid,
       fail,
@@ -602,11 +617,48 @@ function Board({
   );
 
   /* ---- toolbar ---- */
+  const selectedNodes = useMemo(() => nodes.filter((n) => n.selected).map((n) => n.data.node), [nodes]);
   const selectedConfigured = useMemo(
-    () => nodes.filter((n) => n.selected && !isBlankNode(n.data.node)).map((n) => n.data.node),
-    [nodes],
+    () => selectedNodes.filter((n) => !isBlankNode(n)),
+    [selectedNodes],
   );
-  const selectedCount = useMemo(() => nodes.filter((n) => n.selected).length, [nodes]);
+  const selectedCount = selectedNodes.length;
+  const permissionTargetNodes = selectedNodes.length > 0 ? selectedNodes : canvas.nodes;
+  const batchPermissionValue = useMemo<PermissionMode | 'mixed'>(() => {
+    if (permissionTargetNodes.length === 0) return settings.defaultPermissionMode;
+    const first = permissionTargetNodes[0].permissionMode ?? 'workspace';
+    return permissionTargetNodes.every((n) => (n.permissionMode ?? 'workspace') === first) ? first : 'mixed';
+  }, [permissionTargetNodes, settings.defaultPermissionMode]);
+
+  const setBatchPermission = useCallback(
+    async (permissionMode: PermissionMode) => {
+      const targets = permissionTargetNodes.filter(
+        (n) => n.status !== 'running' && (n.permissionMode ?? 'workspace') !== permissionMode,
+      );
+      if (targets.length === 0) return;
+      setBusy(true);
+      try {
+        let latest = canvas;
+        for (const n of targets) {
+          const r = await api.updateNode(cid, n.id, { permissionMode });
+          latest = r.canvas;
+        }
+        onCanvas(latest);
+        const modeLabel =
+          permissionMode === 'plan'
+            ? t('permPlan')
+            : permissionMode === 'full'
+            ? t('permFull')
+            : t('permWorkspace');
+        toast.push('success', t('permBatchApplied', { n: targets.length, mode: modeLabel }));
+      } catch (err) {
+        fail(t('requestFailed'), err);
+      } finally {
+        setBusy(false);
+      }
+    },
+    [permissionTargetNodes, canvas, cid, onCanvas, toast, fail, t],
+  );
 
   const mergeSelected = useCallback(async () => {
     if (selectedConfigured.length < 2) return;
@@ -955,6 +1007,25 @@ function Board({
                 <span>{effectiveAutoCascade ? t('cascadeAutoLabel') : t('cascadeManualLabel')}</span>
               </Button>
             </>
+          )}
+
+          {canvas.nodes.length > 0 && (
+            <PermissionPicker
+              placement="down"
+              value={batchPermissionValue}
+              disabled={busy}
+              headerLabel={
+                selectedCount > 0
+                  ? t('permBatchSelectedTitle', { n: selectedCount })
+                  : t('permBatchAllTitle', { n: canvas.nodes.length })
+              }
+              triggerTitle={
+                selectedCount > 0
+                  ? t('permBatchSelectedTitle', { n: selectedCount })
+                  : t('permBatchAllTitle', { n: canvas.nodes.length })
+              }
+              onChange={(mode) => void setBatchPermission(mode)}
+            />
           )}
 
           {awaitingApprovalCount > 0 && (
