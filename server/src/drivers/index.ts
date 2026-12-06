@@ -349,8 +349,8 @@ export function resolveProviderBinary(id: ProviderId): string | undefined {
   return spec ? findProviderBinary(spec) : undefined;
 }
 
-async function probeCommandOutput(path: string, args: string[], timeoutMs = 12_000): Promise<string | undefined> {
-  const child = spawnProvider(path, args, process.cwd());
+async function probeCommandOutput(id: ProviderId, path: string, args: string[], timeoutMs = 12_000): Promise<string | undefined> {
+  const child = spawnProvider(path, args, process.cwd(), id);
   let output = '';
   for (const stream of [child.stdout, child.stderr]) {
     stream.setEncoding('utf8');
@@ -374,8 +374,8 @@ async function probeCommandOutput(path: string, args: string[], timeoutMs = 12_0
   });
 }
 
-async function probeVersion(path: string): Promise<string | undefined> {
-  const out = await probeCommandOutput(path, ['--version'], 10_000);
+async function probeVersion(id: ProviderId, path: string): Promise<string | undefined> {
+  const out = await probeCommandOutput(id, path, ['--version'], 10_000);
   return out?.trim().split(/\r?\n/)[0];
 }
 
@@ -533,7 +533,7 @@ export function resolveAntigravityModelId(model: string, effort?: string): { mod
 async function discoverDynamicModels(id: ProviderId, binaryPath: string): Promise<ProviderModelOption[]> {
   try {
     if (id === 'antigravity') {
-      const out = await probeCommandOutput(binaryPath, ['models'], 10_000);
+      const out = await probeCommandOutput(id, binaryPath, ['models'], 10_000);
       if (!out) return [];
       const parsed: ProviderModelOption[] = [];
       for (const rawLine of out.split(/\r?\n/)) {
@@ -564,7 +564,7 @@ async function discoverDynamicModels(id: ProviderId, binaryPath: string): Promis
     }
 
     if (id === 'opencode' || id === 'kilo') {
-      const out = await probeCommandOutput(binaryPath, ['models'], 25_000);
+      const out = await probeCommandOutput(id, binaryPath, ['models'], 25_000);
       if (!out) return [];
       const parsed: ProviderModelOption[] = [];
       for (const rawLine of out.split(/\r?\n/)) {
@@ -577,7 +577,7 @@ async function discoverDynamicModels(id: ProviderId, binaryPath: string): Promis
     }
 
     if (id === 'cursor') {
-      const out = await probeCommandOutput(binaryPath, ['models'], 10_000);
+      const out = await probeCommandOutput(id, binaryPath, ['models'], 10_000);
       if (!out) return [];
       const parsed: ProviderModelOption[] = [];
       for (const rawLine of out.split(/\r?\n/)) {
@@ -795,7 +795,7 @@ async function runFullProviderProbe(onPartial?: (providers: DetectedProvider[]) 
       const binaryPath = findProviderBinary(spec);
       const [version, dynamicModels] = binaryPath
         ? await Promise.all([
-            probeVersion(binaryPath).catch(() => undefined),
+            probeVersion(id, binaryPath).catch(() => undefined),
             discoverDynamicModels(id, binaryPath).catch(() => []),
           ])
         : [undefined, []];
@@ -1114,7 +1114,7 @@ export class CliAgentDriver implements AgentDriver {
 
     const runStartMs = Date.now();
     const { args, stdin } = providerCommand(request);
-    const child = spawnProvider(binary, args, cwd);
+    const child = spawnProvider(binary, args, cwd, member.provider);
     const rawStdoutTail: string[] = [];
     const cliVersion = providersCache?.data.find((p) => p.id === member.provider)?.version;
     const output = new AgentOutput(

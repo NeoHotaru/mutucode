@@ -1,11 +1,12 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, mkdir, open, readdir, type FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { ActivityKind, PermissionMode, ProviderModelOption, ToolActivity } from '../../../shared/types';
-import { assertRealPathInside, listWorkspaceFiles, readWorkspaceFile, resolveInside } from '../workspace';
+import { assertRealPathInside, listWorkspaceFiles, resolveInside } from '../workspace';
 import { recordProviderDiagnostic } from './diagnostics';
-import { killProcessTree } from './process';
+import { childEnvironment, killProcessTree, windowsPowerShell } from './process';
 import { getProviderApiConfig, normalizeApiBaseUrl } from './secrets';
 import type { AgentRunRequest, AgentRunResult } from './types';
 
@@ -23,6 +24,7 @@ interface ChatMessage {
 }
 
 const sessions = new Map<string, { scope: string; messages: ChatMessage[] }>();
+const credentialScopeKey = randomBytes(32);
 const MAX_SESSIONS = 40;
 const MAX_TOOL_ROUNDS = 16;
 
@@ -196,32 +198,86 @@ function workspaceToolPath(cwd: string, input: string) {
   return safe;
 }
 
-async function workspaceWritePath(cwd: string, target: string, create: boolean): Promise<string> {
+const fileMutations = new Map<string, Promise<void>>();
+const MAX_FILE_BYTES = 200_000;
+
+async function withWorkspaceFile<T>(
+  cwd: string, target: string, mode: 'read' | 'edit' | 'write', signal: AbortSignal,
+  operation: (file: FileHandle) => Promise<T>,
+): Promise<T> {
   const safe = workspaceToolPath(cwd, target);
   if (!safe.rel) throw new Error('Select a workspace file.');
+  const create = mode === 'write';
   const path = await assertRealPathInside(cwd, safe.abs, create ? 'parents' : false);
-  if (create) await mkdir(dirname(path), { recursive: true });
-  const verified = await assertRealPathInside(cwd, safe.abs, create ? 'leaf' : false);
+  const useFile = async () => {
+    signal.throwIfAborted();
+    if (create) {
+      const parent = await assertRealPathInside(cwd, dirname(safe.abs), 'parents');
+      if (parent !== dirname(path)) throw new Error('Workspace directory changed before opening the file.');
+      await mkdir(parent, { recursive: true });
+    }
+    const checked = await assertRealPathInside(cwd, safe.abs, create ? 'leaf' : false);
+    const before = await lstat(checked, { bigint: true }).catch((error: NodeJS.ErrnoException) => {
+      if (!create || error.code !== 'ENOENT') throw error;
+    });
+    if (before && (!before.isFile() || before.nlink !== 1n)) {
+      throw new Error('Only regular workspace files without hard links are available.');
+    }
+    const flags = (mode === 'read' ? constants.O_RDONLY : constants.O_RDWR)
+      | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0)
+      | (before ? 0 : constants.O_CREAT | constants.O_EXCL);
+    const file = await open(checked, flags, 0o600);
+    try {
+      const verified = await assertRealPathInside(cwd, safe.abs);
+      const [opened, named] = await Promise.all([file.stat({ bigint: true }), lstat(verified, { bigint: true })]);
+      if (!opened.isFile() || !named.isFile() || opened.nlink !== 1n || named.nlink !== 1n
+        || opened.dev !== named.dev || opened.ino !== named.ino
+        || (before && (opened.dev !== before.dev || opened.ino !== before.ino))) {
+        throw new Error('Workspace file changed while it was being opened.');
+      }
+      signal.throwIfAborted();
+      return await operation(file);
+    } finally {
+      await file.close();
+    }
+  };
+  if (mode === 'read') return useFile();
+  const lock = process.platform === 'win32' ? path.toLowerCase() : path;
+  const result = (fileMutations.get(lock) ?? Promise.resolve()).then(useFile);
+  const settled = result.then(() => {}, () => {});
+  fileMutations.set(lock, settled);
   try {
-    const existing = await lstat(verified);
-    if (!existing.isFile() || existing.nlink > 1) throw new Error('Only regular workspace files without hard links can be edited.');
-  } catch (error) {
-    if (!create || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return await result;
+  } finally {
+    if (fileMutations.get(lock) === settled) fileMutations.delete(lock);
   }
-  return verified;
 }
 
-async function searchWorkspace(cwd: string, query: string, relDir = ''): Promise<string> {
+async function readToolFile(file: FileHandle) {
+  const buffer = Buffer.alloc(MAX_FILE_BYTES + 1);
+  const { bytesRead } = await file.read({ buffer, position: 0 });
+  const binary = buffer.subarray(0, Math.min(bytesRead, 4096)).includes(0);
+  return { binary, truncated: bytesRead > MAX_FILE_BYTES, content: buffer.toString('utf8', 0, Math.min(bytesRead, MAX_FILE_BYTES)) };
+}
+
+async function writeToolFile(file: FileHandle, content: string) {
+  const buffer = Buffer.from(content);
+  await file.writeFile(buffer);
+  await file.truncate(buffer.length);
+}
+
+async function searchWorkspace(cwd: string, query: string, relDir: string, signal: AbortSignal): Promise<string> {
   const safe = workspaceToolPath(cwd, relDir || '.');
-  const root = await assertRealPathInside(cwd, safe.abs);
+  await assertRealPathInside(cwd, safe.abs);
   const needle = query.toLowerCase();
   const hits: string[] = [];
 
   async function walk(absDir: string, prefix: string, depth: number): Promise<void> {
+    signal.throwIfAborted();
     if (hits.length >= 40 || depth > 6) return;
     let entries;
     try {
-      entries = await readdir(absDir, { withFileTypes: true });
+      entries = await readdir(await assertRealPathInside(cwd, absDir), { withFileTypes: true });
     } catch {
       return;
     }
@@ -235,26 +291,24 @@ async function searchWorkspace(cwd: string, query: string, relDir = ''): Promise
         continue;
       }
       if (!entry.isFile()) continue;
-      const full = join(absDir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
       try {
-        const info = await lstat(full);
-        if (!info.isFile() || info.nlink > 1 || info.size > 200_000) continue;
-        const text = await readFile(full, 'utf8');
-        if (text.includes('\0')) continue;
-        const lines = text.split(/\r?\n/);
+        const { binary, truncated, content } = await withWorkspaceFile(cwd, rel, 'read', signal, readToolFile);
+        if (binary || truncated) continue;
+        const lines = content.split(/\r?\n/);
         for (let i = 0; i < lines.length && hits.length < 40; i += 1) {
           if (lines[i].toLowerCase().includes(needle)) {
-            const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
             hits.push(`${rel}:${i + 1}: ${lines[i].trim().slice(0, 180)}`);
           }
         }
       } catch {
+        signal.throwIfAborted();
         /* ignore unreadable file */
       }
     }
   }
 
-  await walk(root, safe.rel, 0);
+  await walk(safe.abs, safe.rel, 0);
   return hits.length > 0 ? hits.join('\n') : `No matches for "${query}".`;
 }
 
@@ -262,9 +316,9 @@ async function runWorkspaceShell(cwd: string, command: string, signal: AbortSign
   signal.throwIfAborted();
   const isWin = process.platform === 'win32';
   const child = spawn(
-    isWin ? 'powershell.exe' : 'sh',
+    isWin ? windowsPowerShell() : '/bin/sh',
     isWin ? ['-NoProfile', '-Command', command] : ['-c', command],
-    { cwd, detached: !isWin, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd, env: childEnvironment(), detached: !isWin, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   let out = '';
   const append = (chunk: string) => {
@@ -321,10 +375,7 @@ async function executeTool(
 
   if (name === 'read_file') {
     const path = typeof args.path === 'string' ? args.path : '';
-    const safe = workspaceToolPath(cwd, path);
-    const verified = await assertRealPathInside(cwd, safe.abs);
-    if ((await lstat(verified)).nlink > 1) throw new Error('Hard-linked files are unavailable to workspace tools.');
-    const res = await readWorkspaceFile(cwd, safe.rel);
+    const res = await withWorkspaceFile(cwd, path, 'read', signal, readToolFile);
     return {
       output: res.binary ? '(binary file)' : res.content,
       kind: 'read',
@@ -336,7 +387,7 @@ async function executeTool(
   if (name === 'search_files') {
     const query = typeof args.query === 'string' ? args.query : '';
     const dir = typeof args.dir === 'string' ? args.dir : '';
-    const output = await searchWorkspace(cwd, query, dir);
+    const output = await searchWorkspace(cwd, query, dir, signal);
     return { output, kind: 'search', title: `Search: ${query.slice(0, 60)}` };
   }
 
@@ -352,7 +403,7 @@ async function executeTool(
   if (name === 'write_file') {
     const path = typeof args.path === 'string' ? args.path : '';
     const content = typeof args.content === 'string' ? args.content : '';
-    await writeFile(await workspaceWritePath(cwd, path, true), content, 'utf8');
+    await withWorkspaceFile(cwd, path, 'write', signal, (file) => writeToolFile(file, content));
     return { output: `Wrote ${content.length} chars to ${path}.`, kind: 'edit', title: `Write: ${path}`, filePath: path };
   }
 
@@ -360,12 +411,14 @@ async function executeTool(
     const path = typeof args.path === 'string' ? args.path : '';
     const oldText = typeof args.old_text === 'string' ? args.old_text : '';
     const newText = typeof args.new_text === 'string' ? args.new_text : '';
-    await workspaceWritePath(cwd, path, false);
-    const existing = await readWorkspaceFile(cwd, workspaceToolPath(cwd, path).rel);
-    if (existing.binary || existing.truncated || !oldText || !existing.content.includes(oldText)) {
-      return { output: 'Error: expected text not found in a supported text file.', kind: 'edit', title: `Edit: ${path}`, filePath: path, isError: true };
-    }
-    await writeFile(await workspaceWritePath(cwd, path, false), existing.content.replace(oldText, () => newText), 'utf8');
+    await withWorkspaceFile(cwd, path, 'edit', signal, async (file) => {
+      const existing = await readToolFile(file);
+      if (existing.binary || existing.truncated || !oldText || !existing.content.includes(oldText)) {
+        throw new Error('Expected text not found in a supported text file.');
+      }
+      signal.throwIfAborted();
+      await writeToolFile(file, existing.content.replace(oldText, () => newText));
+    });
     return { output: `Updated ${path}.`, kind: 'edit', title: `Edit: ${path}`, filePath: path };
   }
 
@@ -398,7 +451,11 @@ export async function runDeepSeekTurn(
   }
 
   const model = member.model || 'deepseek-reasoner';
-  const scope = JSON.stringify([resolve(cwd), normalizeApiBaseUrl(cfg.baseUrl, 'https://api.deepseek.com'), model, permissionMode]);
+  const credential = createHmac('sha256', credentialScopeKey).update(cfg.apiKey).digest('hex');
+  const scope = JSON.stringify([
+    request.sessionOwner?.canvasId, request.sessionOwner?.nodeId, member.id,
+    resolve(cwd), normalizeApiBaseUrl(cfg.baseUrl, 'https://api.deepseek.com'), model, permissionMode, credential,
+  ]);
   const previous = member.sessionId ? sessions.get(member.sessionId) : undefined;
   const resumed = previous?.scope === scope ? previous : undefined;
   const sessionId = (resumed && member.sessionId) || `ds-${randomUUID()}`;

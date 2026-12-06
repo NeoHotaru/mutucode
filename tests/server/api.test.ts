@@ -770,7 +770,7 @@ describe('provider JSONL decoding', () => {
           pendingPromptId = msg.id;
           send({ method: 'session/update', params: { sessionId: 'acp-sess-99', update: { sessionUpdate: 'agent_thought_chunk', content: { type: 'text', text: 'Planning edit...' } } } });
           send({ method: 'session/update', params: { sessionId: 'acp-sess-99', update: { sessionUpdate: 'tool_call', toolCallId: 'tc-1', title: 'Edit app.ts', kind: 'edit', status: 'in_progress', locations: [{ path: 'src/app.ts' }] } } });
-          send({ id: 900, method: 'session/request_permission', params: { sessionId: 'acp-sess-99', toolCall: { toolCallId: 'tc-1', kind: 'edit' }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }] } });
+          send({ id: 900, method: 'session/request_permission', params: { sessionId: 'acp-sess-99', toolCall: { toolCallId: 'tc-1', kind: 'edit', locations: [{ path: 'src/app.ts' }] }, options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }] } });
         } else if (msg.id === 900) {
           const picked = msg.result?.outcome?.optionId ?? 'none';
           send({ method: 'session/update', params: { sessionId: 'acp-sess-99', update: { sessionUpdate: 'tool_call_update', toolCallId: 'tc-1', status: 'completed' } } });

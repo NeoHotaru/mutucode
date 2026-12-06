@@ -175,7 +175,7 @@ function AgentNodeCardImpl({ data, selected }: NodeProps<MeshFlowNode>) {
       .replace(/\s+/g, ' ')
       .trim();
   const rawPreview =
-    n.status === 'error' && n.errorMessage
+    (n.status === 'error' || n.status === 'stopped') && n.errorMessage
       ? n.errorMessage
       : n.status === 'running'
       ? tail(cleanSnippet(n.livePreview || ''), 120)

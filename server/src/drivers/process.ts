@@ -4,9 +4,53 @@ import { homedir } from 'node:os';
 import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
+import type { ProviderId } from '../../../shared/types';
 
 export const execFileAsync = promisify(execFile);
 const windows = process.platform === 'win32';
+
+const baseEnv = [
+  'PATH', 'HOME', 'USER', 'LOGNAME', 'SHELL', 'TERM', 'COLORTERM', 'LANG', 'LANGUAGE', 'LC_ALL', 'LC_CTYPE',
+  'TMP', 'TEMP', 'TMPDIR', 'TZ', 'DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS',
+  'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME', 'XDG_STATE_HOME', 'XDG_RUNTIME_DIR',
+  'SYSTEMROOT', 'WINDIR', 'COMSPEC', 'PATHEXT', 'SYSTEMDRIVE', 'USERPROFILE', 'USERNAME', 'USERDOMAIN',
+  'APPDATA', 'LOCALAPPDATA', 'PROGRAMDATA', 'PROGRAMFILES', 'PROGRAMFILES(X86)', 'PROGRAMW6432', 'PUBLIC',
+  'HOMEDRIVE', 'HOMEPATH', 'NUMBER_OF_PROCESSORS', 'PROCESSOR_ARCHITECTURE', 'OS',
+  'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'NO_PROXY', 'SSL_CERT_FILE', 'SSL_CERT_DIR', 'NODE_EXTRA_CA_CERTS',
+];
+
+const providerEnv: Partial<Record<ProviderId, readonly string[]>> = {
+  codex: ['CODEX_HOME', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+  claude: ['CLAUDE_CONFIG_DIR', 'CLAUDE_CODE_OAUTH_TOKEN', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_BASE_URL'],
+  cursor: ['CURSOR_API_KEY', 'CURSOR_AGENT_API_KEY'],
+  antigravity: ['ANTIGRAVITY_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY'],
+  gemini: ['GEMINI_API_KEY', 'GOOGLE_API_KEY', 'GOOGLE_APPLICATION_CREDENTIALS', 'GOOGLE_CLOUD_PROJECT', 'GOOGLE_CLOUD_LOCATION', 'GOOGLE_GENAI_USE_VERTEXAI'],
+  copilot: ['COPILOT_GITHUB_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN'],
+  kimi: ['KIMI_API_KEY', 'KIMI_BASE_URL', 'MOONSHOT_API_KEY'],
+  qwen: ['QWEN_API_KEY', 'DASHSCOPE_API_KEY', 'OPENAI_API_KEY', 'OPENAI_BASE_URL'],
+  kilo: ['KILO_API_KEY'],
+  droid: ['FACTORY_API_KEY'],
+  auggie: ['AUGMENT_API_TOKEN', 'AUGMENT_API_URL'],
+  goose: ['GOOSE_PROVIDER', 'GOOSE_MODEL', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'GOOGLE_API_KEY'],
+  devin: ['DEVIN_API_KEY'],
+  kiro: ['KIRO_API_KEY'],
+  amp: ['AMP_API_KEY', 'AMP_URL'],
+  opencode: ['OPENCODE_CONFIG', 'OPENCODE_CONFIG_DIR', 'OPENAI_API_KEY', 'OPENAI_BASE_URL', 'ANTHROPIC_API_KEY', 'GOOGLE_GENERATIVE_AI_API_KEY', 'OPENROUTER_API_KEY', 'DEEPSEEK_API_KEY'],
+};
+
+export function childEnvironment(provider?: ProviderId, source = process.env): NodeJS.ProcessEnv {
+  const allowed = new Set([...baseEnv, ...(provider ? providerEnv[provider] ?? [] : [])]);
+  const env = Object.fromEntries(Object.entries(source).filter(([key]) => {
+    const upper = key.toUpperCase();
+    return allowed.has(key) || ((windows || /^(?:https?|all|no)_proxy$/i.test(key)) && allowed.has(upper));
+  }));
+  if (windows) env.NoDefaultCurrentDirectoryInExePath = '1';
+  return env;
+}
+
+export function windowsPowerShell(): string {
+  return join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+}
 
 function isExecutable(path: string): boolean {
   try {
@@ -114,6 +158,7 @@ export async function execGit(cwd: string, args: string[]): Promise<string> {
   const command = invocation(binary, ['-c', 'core.fsmonitor=false', '--literal-pathspecs', ...args]);
   const { stdout } = await execFileAsync(command.executable, command.args, {
     cwd,
+    env: { ...childEnvironment(), GIT_CEILING_DIRECTORIES: process.env.GIT_CEILING_DIRECTORIES },
     windowsHide: true,
     windowsVerbatimArguments: command.verbatim,
     timeout: 30_000,
@@ -122,12 +167,9 @@ export async function execGit(cwd: string, args: string[]): Promise<string> {
   return stdout;
 }
 
-export function spawnProvider(binary: string, args: string[], cwd: string) {
+export function spawnProvider(binary: string, args: string[], cwd: string, provider?: ProviderId) {
   const command = invocation(binary, args);
-  const env: NodeJS.ProcessEnv = {
-    ...process.env,
-    ...(windows ? { NoDefaultCurrentDirectoryInExePath: '1' } : {}),
-  };
+  const env = childEnvironment(provider);
   if (windows && basename(binary).toLowerCase() === 'cursor-agent.cmd' && !env.NODE_COMPILE_CACHE && env.LOCALAPPDATA) {
     env.NODE_COMPILE_CACHE = join(env.LOCALAPPDATA, 'cursor-compile-cache');
   }

@@ -72,6 +72,46 @@ describe('DagEngine', () => {
   });
   const calls = (count: number) => vi.waitFor(() => expect(driver.calls).toHaveLength(count), { timeout: 8_000 });
 
+  it('holds higher privilege and cross-workspace handoffs until the target is run directly', async () => {
+    const source = add('Plan');
+    const elevated = add('Edit');
+    const remote = add('Other project');
+    const full = add('Full access');
+    engine.updateNode(canvas, source, { permissionMode: 'plan' });
+    engine.updateNode(canvas, full, { permissionMode: 'full' });
+    engine.updateNode(canvas, remote, { permissionMode: 'plan', cwd: dirname(dir) });
+    for (const target of [elevated, remote, full]) engine.addEdge(canvas, source.id, target.id);
+    engine.runCanvas(canvas);
+    await calls(1);
+    driver.calls[0].finish('Draft for review');
+    await vi.waitFor(() => expect([elevated.status, remote.status, full.status]).toEqual(['stopped', 'stopped', 'stopped']));
+    expect(driver.calls).toHaveLength(1);
+    expect(elevated.errorMessage).toContain('run this node directly');
+    engine.approveNode(canvas, source);
+    expect(driver.calls).toHaveLength(1);
+    engine.runNode(canvas, elevated);
+    await calls(2);
+    expect(driver.calls[1].prompt).toContain('Draft for review');
+  });
+
+  it('keeps lower-privilege model rework requests for user review', async () => {
+    const editor = add('Editor');
+    const reviewer = add('Reviewer');
+    engine.updateNode(canvas, reviewer, { permissionMode: 'plan' });
+    engine.addEdge(canvas, editor.id, reviewer.id);
+    engine.runNode(canvas, editor);
+    await calls(1);
+    driver.calls[0].finish('Draft');
+    await calls(2);
+    driver.calls[1].finish('<rework to="Editor">Revise the draft.</rework>');
+    await vi.waitFor(() => expect(reviewer.status).toBe('done'));
+    expect(reviewer.reworkRequest?.targetParentId).toBe(editor.id);
+    expect(driver.calls).toHaveLength(2);
+    engine.reworkNode(canvas, reviewer);
+    await calls(3);
+    expect(driver.calls[2].prompt).toContain('Revise the draft.');
+  });
+
   it('rejects cycles, duplicate edges and self-loops', () => {
     const [a, b, c] = ['A', 'B', 'C'].map((title) => add(title));
     engine.addEdge(canvas, a.id, b.id);

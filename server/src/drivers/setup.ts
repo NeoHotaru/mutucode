@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ProviderAuthStatus, ProviderId, ProviderJobStatus } from '../../../shared/types';
-import { findBinary, killProcessTree, spawnProvider } from './process';
+import { childEnvironment, findBinary, killProcessTree, spawnProvider, windowsPowerShell } from './process';
 
 const isWin = process.platform === 'win32';
 const jobs = new Map<ProviderId, ProviderJobStatus>();
@@ -339,7 +339,7 @@ export function startProviderInstall(
   let child;
   try {
     if (options.update && options.binaryPath && recipe.updateArgs) {
-      child = spawnProvider(options.binaryPath, recipe.updateArgs, homedir());
+      child = spawnProvider(options.binaryPath, recipe.updateArgs, homedir(), providerId);
     } else {
       const step = isWin ? recipe.win : recipe.posix;
       const resolvedBin = step.bin === 'npm' || step.bin === 'uv' ? findBinary(step.bin) ?? step.bin : step.bin;
@@ -348,6 +348,7 @@ export function startProviderInstall(
       } else {
         child = spawn(resolvedBin, step.args, {
           cwd: homedir(),
+          env: childEnvironment(),
           stdio: ['ignore', 'pipe', 'pipe'],
           windowsHide: true,
           shell: false,
@@ -439,7 +440,7 @@ export async function startProviderLogin(
   jobs.set(providerId, job);
 
   if (recipe.directArgs) {
-    const child = spawnProvider(binaryPath, recipe.directArgs, homedir());
+    const child = spawnProvider(binaryPath, recipe.directArgs, homedir(), providerId);
     activeChildren.set(providerId, child);
     const onData = (chunk: string) => {
       const clean = stripAnsi(chunk);
@@ -517,7 +518,7 @@ export async function startProviderLogin(
   const args = recipe.terminalArgs ?? [];
   if (isWin) {
     const child = spawn(
-      'powershell.exe',
+      windowsPowerShell(),
       ['-NoProfile', '-Command', `& $env:NM_LOGIN_BIN @($env:NM_LOGIN_ARGS -split ' ' | Where-Object { $_ })`],
       {
         cwd: homedir(),
@@ -526,7 +527,7 @@ export async function startProviderLogin(
         windowsHide: false,
         shell: false,
         env: {
-          ...process.env,
+          ...childEnvironment(providerId),
           NM_LOGIN_BIN: binaryPath,
           NM_LOGIN_ARGS: args.join(' '),
         },

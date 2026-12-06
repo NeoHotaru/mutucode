@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ProviderId } from '../../../shared/types';
+import { childEnvironment, windowsPowerShell } from './process';
 
 export interface StoredProviderSecret {
   apiKey?: string;
+  protectedApiKey?: string;
   baseUrl?: string;
 }
 
@@ -26,10 +29,57 @@ function readAllSecrets(): Record<string, StoredProviderSecret> {
   try {
     if (!existsSync(path)) return {};
     const parsed = JSON.parse(readFileSync(path, 'utf8'));
-    return parsed && typeof parsed === 'object' ? (parsed as Record<string, StoredProviderSecret>) : {};
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) return parsed;
+    throw new Error('Invalid provider settings.');
   } catch {
-    return {};
+    throw new Error('Unable to read provider settings.');
   }
+}
+
+function windowsProtect(value: string, operation: 'Protect' | 'Unprotect'): string {
+  const script = [
+    "$ErrorActionPreference = 'Stop'",
+    'Add-Type -AssemblyName System.Security',
+    '$inputBytes = [Convert]::FromBase64String([Console]::In.ReadToEnd())',
+    `$outputBytes = [Security.Cryptography.ProtectedData]::${operation}($inputBytes, $null, [Security.Cryptography.DataProtectionScope]::CurrentUser)`,
+    '[Console]::Write([Convert]::ToBase64String($outputBytes))',
+  ].join('; ');
+  try {
+    return execFileSync(windowsPowerShell(), ['-NoProfile', '-NonInteractive', '-Command', script], {
+      input: value, encoding: 'utf8', env: childEnvironment(), windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'], timeout: 10_000,
+    }).trim();
+  } catch {
+    throw new Error('Windows could not access the saved API key for this user.');
+  }
+}
+
+const decrypted = new Map<ProviderId, { protectedApiKey: string; apiKey: string }>();
+
+function storeApiKey(entry: StoredProviderSecret, key: string): void {
+  if (process.platform === 'win32') {
+    entry.protectedApiKey = windowsProtect(Buffer.from(key, 'utf8').toString('base64'), 'Protect');
+    delete entry.apiKey;
+  } else {
+    entry.apiKey = key;
+  }
+}
+
+function readApiKey(id: ProviderId, entry: StoredProviderSecret, all: Record<string, StoredProviderSecret>): string | undefined {
+  if (process.platform === 'win32' && entry.protectedApiKey) {
+    const cached = decrypted.get(id);
+    if (cached?.protectedApiKey === entry.protectedApiKey) return cached.apiKey;
+    const apiKey = Buffer.from(windowsProtect(entry.protectedApiKey, 'Unprotect'), 'base64').toString('utf8');
+    decrypted.set(id, { protectedApiKey: entry.protectedApiKey, apiKey });
+    return apiKey;
+  }
+  const key = entry.apiKey?.trim();
+  if (process.platform === 'win32' && key) {
+    storeApiKey(entry, key);
+    writeAllSecrets(all);
+    decrypted.set(id, { protectedApiKey: entry.protectedApiKey!, apiKey: key });
+  }
+  return key;
 }
 
 function writeAllSecrets(data: Record<string, StoredProviderSecret>): void {
@@ -79,8 +129,9 @@ export function getProviderApiConfig(id: ProviderId): { apiKey?: string; baseUrl
   const entry = all[id] ?? {};
   const defaultUrl = DEFAULT_BASE_URLS[id] ?? 'https://api.deepseek.com';
   const baseUrl = entry.baseUrl?.trim() || defaultUrl;
-  if (entry.apiKey?.trim()) {
-    return { apiKey: entry.apiKey.trim(), baseUrl, source: 'file' };
+  const apiKey = readApiKey(id, entry, all);
+  if (apiKey) {
+    return { apiKey, baseUrl, source: 'file' };
   }
   for (const envName of ENV_API_KEYS[id] ?? []) {
     const val = process.env[envName]?.trim();
@@ -124,15 +175,16 @@ export function setProviderApiConfig(
 
   if (update.clearKey) {
     delete next.apiKey;
+    delete next.protectedApiKey;
   } else if (update.apiKey !== undefined) {
     const trimmed = update.apiKey.trim();
-    if (trimmed) next.apiKey = trimmed;
+    if (trimmed) storeApiKey(next, trimmed);
   }
 
   if (update.baseUrl !== undefined) {
     const baseUrl = normalizeApiBaseUrl(update.baseUrl, defaultUrl);
     if (baseUrl !== (prev.baseUrl || defaultUrl) && !update.clearKey && !update.apiKey?.trim()
-      && (prev.apiKey || (baseUrl !== defaultUrl && getProviderApiConfig(id).source === 'env'))) {
+      && (prev.apiKey || prev.protectedApiKey || (baseUrl !== defaultUrl && getProviderApiConfig(id).source === 'env'))) {
       throw new Error('Enter the API key for the new endpoint before changing the Base URL.');
     }
     next.baseUrl = baseUrl;
@@ -140,5 +192,6 @@ export function setProviderApiConfig(
 
   all[id] = next;
   writeAllSecrets(all);
+  if (update.clearKey) decrypted.delete(id);
   return getProviderPublicApiInfo(id);
 }

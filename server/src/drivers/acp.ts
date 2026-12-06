@@ -1,5 +1,7 @@
 import { createInterface } from 'node:readline';
+import { lstat } from 'node:fs/promises';
 import type { ActivityKind, ActivityStatus, PermissionMode, ToolActivity } from '../../../shared/types';
+import { assertRealPathInside, resolveInside } from '../workspace';
 import { recordProviderDiagnostic } from './diagnostics';
 import { killProcessTree, spawnProvider } from './process';
 import type { AgentRunRequest, AgentRunResult } from './types';
@@ -62,7 +64,7 @@ function mapAcpStatus(rawStatus: string | undefined): ActivityStatus {
 function pickPermissionOptionId(
   options: unknown,
   permissionMode: PermissionMode,
-  toolKind?: string,
+  allowed: boolean,
 ): string | undefined {
   if (!Array.isArray(options) || options.length === 0) return undefined;
   const items = options
@@ -75,10 +77,7 @@ function pickPermissionOptionId(
     .filter((o): o is { optionId: string; kind: string } => Boolean(o.optionId));
 
   if (items.length === 0) return undefined;
-  const isReadOnlyTool = ['read', 'search', 'think', 'fetch'].includes((toolKind ?? '').toLowerCase());
-  const shouldAllow = permissionMode !== 'plan' || isReadOnlyTool;
-
-  if (shouldAllow) {
+  if (allowed) {
     const allow = (permissionMode === 'full' && items.find((i) => i.kind === 'allow_always'))
       || items.find((i) => i.kind === 'allow_once');
     if (allow) return allow.optionId;
@@ -89,6 +88,28 @@ function pickPermissionOptionId(
     if (hit) return hit.optionId;
   }
   return undefined;
+}
+
+async function permitsToolCall(cwd: string, permissionMode: PermissionMode, toolCall?: Record<string, unknown>) {
+  if (permissionMode === 'full') return true;
+  const kind = asString(toolCall?.kind)?.toLowerCase();
+  if (kind === 'think') return true;
+  const writes = kind === 'edit' || kind === 'delete' || kind === 'move';
+  if (kind !== 'read' && kind !== 'search' && !(writes && permissionMode === 'workspace')) return false;
+  const locations = toolCall?.locations;
+  if (!Array.isArray(locations) || locations.length < (kind === 'move' ? 2 : 1)) return false;
+  for (const location of locations) {
+    const path = asString(asRecord(location)?.path);
+    const safe = path && resolveInside(cwd, path);
+    if (!safe || (writes && !safe.rel) || safe.rel.split('/').some((segment) =>
+      ['.git', '.nodemesh-worktrees'].includes(segment.toLowerCase()))) return false;
+    const verified = await assertRealPathInside(cwd, safe.abs, writes ? 'parents' : false);
+    const file = await lstat(verified).catch((error: NodeJS.ErrnoException) => {
+      if (!writes || error.code !== 'ENOENT') throw error;
+    });
+    if (file?.isSymbolicLink() || (file?.isFile() && file.nlink > 1)) return false;
+  }
+  return true;
 }
 
 /**
@@ -107,7 +128,7 @@ export async function runAcpTurn(
     throw new DOMException('Aborted', 'AbortError');
   }
 
-  const child = spawnProvider(binary, acpArgs, cwd);
+  const child = spawnProvider(binary, acpArgs, cwd, member.provider);
   const startedMs = Date.now();
   const pending = new Map<number, PendingRpc>();
   let nextId = 1;
@@ -116,6 +137,7 @@ export async function runAcpTurn(
   let exitCode: number | null | undefined;
   let agentVersion: string | undefined;
   let sessionId = member.sessionId;
+  let prompting = false;
   let thinkingId: string | undefined;
   let thinkingBuffer = '';
   let closed = false;
@@ -232,13 +254,14 @@ export async function runAcpTurn(
     }
   };
 
-  const handleServerRequest = (msg: JsonRpcMessage) => {
+  const handleServerRequest = async (msg: JsonRpcMessage) => {
     if (msg.id === undefined || !msg.method) return;
     if (msg.method === 'session/request_permission') {
       const params = asRecord(msg.params);
       const toolCall = asRecord(params?.toolCall);
-      const toolKind = asString(toolCall?.kind);
-      const optionId = pickPermissionOptionId(params?.options, permissionMode, toolKind);
+      const allowed = prompting && !signal.aborted && sessionId !== undefined && params?.sessionId === sessionId
+        && await permitsToolCall(cwd, permissionMode, toolCall).catch(() => false);
+      const optionId = pickPermissionOptionId(params?.options, permissionMode, allowed && prompting && !signal.aborted);
       sendMessage({
         id: msg.id,
         result: optionId
@@ -285,7 +308,7 @@ export async function runAcpTurn(
       return;
     }
     if (msg.id !== undefined && msg.method) {
-      handleServerRequest(msg);
+      void handleServerRequest(msg);
       return;
     }
     if (msg.method) {
@@ -361,6 +384,7 @@ export async function runAcpTurn(
     }
 
     // Prompt turns can take many minutes; timeout is enforced by DagEngine's nodeTimeoutMinutes & AbortSignal.
+    prompting = true;
     await rpc(
       'session/prompt',
       {
@@ -406,6 +430,7 @@ export async function runAcpTurn(
     }
     throw new Error(fullMsg);
   } finally {
+    prompting = false;
     signal.removeEventListener('abort', abort);
     try {
       child.stdin.end();

@@ -40,7 +40,7 @@ All shared TypeScript types live in `shared/types.ts`.
 
 ### Execution & Steering
 - `POST /api/canvases/:canvasId/run` (body?: `{ nodeIds?: string[] }`) → `{ ok: true; startedNodeIds: string[]; waitingNodeIds: string[] }`
-  Runs the DAG! Root/ready nodes start in parallel immediately; downstream nodes with unfinished parents enter `waiting` and trigger automatically when ALL their upstream parents finish (receiving structured `<upstream_context>`).
+  Runs the DAG. Ready nodes start in parallel. Downstream nodes receive structured `<upstream_context>`. Handoffs into Full mode, a higher permission level, or a different workspace require running the target node directly. Automatic rework uses the same permission check.
 - `POST /api/canvases/:canvasId/stop` → `{ ok: true }` (kills all running processes on the canvas)
 - `POST /api/canvases/:canvasId/nodes/:nodeId/run` → `{ ok: true }` (runs this node immediately, and when it finishes, triggers any ready downstream nodes!)
 - `POST /api/canvases/:canvasId/nodes/:nodeId/stop` → `{ ok: true }` (kills this node's running process tree immediately)

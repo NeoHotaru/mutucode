@@ -3,7 +3,7 @@ import { stat } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import type {
   AgentMember, AppSettings, CanvasDocument, CanvasEdgeData, CanvasNodeData, CreateCanvasRequest, CreateNodeRequest,
-  MergeNodesRequest, NodeMessage, QueuedNodeMessage, SendNodeChatRequest, ServerWsEvent, UpdateNodeRequest,
+  MergeNodesRequest, NodeMessage, PermissionMode, QueuedNodeMessage, SendNodeChatRequest, ServerWsEvent, UpdateNodeRequest,
 } from '../../shared/types';
 import { ProcessTerminationError, type AgentDriver } from './drivers';
 import { CanvasStore, now } from './store';
@@ -33,8 +33,13 @@ type UpstreamInput = {
 
 type QueuedRun = {
   canvas: CanvasDocument;
-  node: CanvasNodeData;
+  cwd: string;
+  permissionMode: PermissionMode;
+  automatic: boolean;
 };
+
+const permissionRank: Record<PermissionMode, number> = { plan: 0, workspace: 1, full: 2 };
+const handoffReview = 'Review the upstream output and run this node directly to authorize the handoff.';
 
 const configured = (node: CanvasNodeData) => node.kind !== 'blank' && node.members.length > 0 && Boolean(node.prompt.trim());
 const point = (nodeId: string, edges: CanvasEdgeData[]) => edges.filter((edge) => edge.target === nodeId);
@@ -72,6 +77,7 @@ export function parseReworks(output: string, parents: CanvasNodeData[]): ParsedR
           return Boolean(t) && (t.includes(low) || low.includes(t));
         });
     }
+    if (rawTarget && !parent) continue;
     parent ??= parents[0];
     const existing = byParent.get(parent.id);
     if (existing) {
@@ -484,7 +490,12 @@ export class DagEngine {
     const startedNodeIds: string[] = [];
     const queuedNodeIds: string[] = [];
     for (const node of ready) {
-      const startedNow = this.enqueueOrStart(canvas, node, this.parents(canvas, node.id));
+      const parents = this.parents(canvas, node.id);
+      if (!this.canAutoStart(canvas, node, parents)) {
+        this.holdHandoff(canvas, node);
+        continue;
+      }
+      const startedNow = this.enqueueOrStart(canvas, node, parents, true);
       if (startedNow) startedNodeIds.push(node.id);
       else queuedNodeIds.push(node.id);
     }
@@ -770,6 +781,25 @@ export class DagEngine {
     return resolve(node.cwd || canvas.workspaceDir);
   }
 
+  private canAutoHandoff(canvas: CanvasDocument, source: CanvasNodeData, target: CanvasNodeData): boolean {
+    const targetMode = target.permissionMode ?? 'workspace';
+    return targetMode !== 'full' && this.baseDirectory(canvas, target) === (source.lastRunWorkspace ?? this.baseDirectory(canvas, source))
+      && permissionRank[targetMode] <= permissionRank[source.lastRunPermissionMode ?? 'plan'];
+  }
+
+  private canAutoStart(canvas: CanvasDocument, node: CanvasNodeData, parents: CanvasNodeData[]): boolean {
+    return parents.every((parent) => this.canAutoHandoff(canvas, parent, node));
+  }
+
+  private holdHandoff(canvas: CanvasDocument, node: CanvasNodeData): void {
+    this.pendingQueue.delete(node.id);
+    node.status = 'stopped';
+    node.errorMessage = handoffReview;
+    node.finishedAt = now();
+    this.publish(canvas);
+    this.emitStatus(canvas, node);
+  }
+
   private worktree(node: CanvasNodeData) {
     return node.worktreePath && node.worktreeBranch ? { path: node.worktreePath, branch: node.worktreeBranch } : undefined;
   }
@@ -806,11 +836,12 @@ export class DagEngine {
     return typeof val === 'number' && val > 0 ? val : 0;
   }
 
-  private enqueueOrStart(canvas: CanvasDocument, node: CanvasNodeData, parents: CanvasNodeData[]): boolean {
+  private enqueueOrStart(canvas: CanvasDocument, node: CanvasNodeData, parents: CanvasNodeData[], automatic = false): boolean {
     const cap = this.maxConcurrent();
     if (cap > 0 && this.runs.size >= cap) {
       if (!this.pendingQueue.has(node.id)) {
-        this.pendingQueue.set(node.id, { canvas, node });
+        this.pendingQueue.set(node.id, { canvas, cwd: this.baseDirectory(canvas, node),
+          permissionMode: node.permissionMode ?? 'workspace', automatic });
       }
       if (node.status !== 'waiting' || node.awaitingApproval || node.reworkRequest || node.errorMessage) {
         node.status = 'waiting';
@@ -835,7 +866,13 @@ export class DagEngine {
       const current = entry.canvas.nodes.find((n) => n.id === nodeId);
       if (!current || this.suppressed.has(nodeId) || this.runs.has(nodeId)) continue;
       if (!this.runnable(entry.canvas, current)) continue;
-      this.start(entry.canvas, current, this.parentsWithOutput(entry.canvas, current.id));
+      const parents = this.parentsWithOutput(entry.canvas, current.id);
+      if (entry.cwd !== this.baseDirectory(entry.canvas, current) || entry.permissionMode !== (current.permissionMode ?? 'workspace')
+        || (entry.automatic && !this.canAutoStart(entry.canvas, current, parents))) {
+        this.holdHandoff(entry.canvas, current);
+        continue;
+      }
+      this.start(entry.canvas, current, parents);
     }
   }
 
@@ -1013,13 +1050,17 @@ export class DagEngine {
       const prompt = [instrBlock, basePrompt, context, downstreamGuide].filter(Boolean).join('\n\n');
       const output = await this.runMembers(canvas, node, config, cwd, prompt, context, parents, signal, chat);
       signal.throwIfAborted();
+      const runMode = config.permissionMode ?? 'workspace';
+      const sameHandoffScope = node.lastRunPermissionMode === runMode && node.lastRunWorkspace === config.cwd;
       node.lastOutput = output;
+      node.lastRunPermissionMode = runMode;
+      node.lastRunWorkspace = config.cwd;
       const latestChildren = canvas.edges
         .filter((e) => e.source === node.id)
         .map((e) => canvas.nodes.find((n) => n.id === e.target))
         .filter((n): n is CanvasNodeData => Boolean(n));
       const nextDelegations = parseDelegations(output, latestChildren);
-      if (nextDelegations || !chat) node.delegatedTasks = nextDelegations;
+      if (nextDelegations || !chat || !sameHandoffScope) node.delegatedTasks = nextDelegations;
       const currentParents = this.parents(canvas, node.id);
       const reworks = parseReworks(output, currentParents);
       parsedReworks = reworks;
@@ -1045,7 +1086,8 @@ export class DagEngine {
     try {
       if (node.status === 'done' && !this.closing && !this.steering.has(node.id)) {
         // 0. If the user queued follow-up message(s) while this node was running, run the next queued message before cascading downstream
-        if (node.queuedMessages && node.queuedMessages.length > 0) {
+        if (node.queuedMessages?.length && config.cwd === this.baseDirectory(canvas, node)
+          && (config.permissionMode ?? 'workspace') === (node.permissionMode ?? 'workspace')) {
           const [nextQueued, ...restQueued] = node.queuedMessages;
           node.queuedMessages = restQueued.length > 0 ? restQueued : undefined;
           this.publish(canvas);
@@ -1067,7 +1109,8 @@ export class DagEngine {
               const edgeKey = `${rw.targetParentId}->${node.id}`;
               const used = this.reworkCounts.get(edgeKey) ?? 0;
               const parentNode = canvas.nodes.find((n) => n.id === rw.targetParentId);
-              return Boolean(parentNode && !this.runs.has(parentNode.id) && used < maxRework);
+              return Boolean(parentNode && !parentNode.manualTrigger && !this.runs.has(parentNode.id)
+                && used < maxRework && this.canAutoHandoff(canvas, node, parentNode));
             });
             if (actionable.length > 0) {
               for (const rw of actionable) {
@@ -1299,7 +1342,8 @@ export class DagEngine {
     let failed = false;
     try {
       const result = await this.driver.run({
-        member: { ...member }, cwd, prompt, permissionMode: config.permissionMode ?? 'workspace', signal,
+        member: { ...member }, sessionOwner: { canvasId: canvas.id, nodeId: node.id },
+        cwd, prompt, permissionMode: config.permissionMode ?? 'workspace', signal,
         onDelta: (delta) => {
           if (signal.aborted || !streaming || !delta) return;
           message.content += delta;
@@ -1427,7 +1471,12 @@ export class DagEngine {
     for (const target of directCandidates) {
       if (this.runs.has(target.id) || this.pendingQueue.has(target.id)) continue;
       if (this.ready(canvas, target.id, new Set(), true)) {
-        const launchedNow = this.enqueueOrStart(canvas, target, this.parents(canvas, target.id));
+        const parents = this.parents(canvas, target.id);
+        if (!this.canAutoStart(canvas, target, parents)) {
+          this.holdHandoff(canvas, target);
+          continue;
+        }
+        const launchedNow = this.enqueueOrStart(canvas, target, parents, true);
         if (launchedNow) {
           started.push(target.id);
           startedSet.add(target.id);

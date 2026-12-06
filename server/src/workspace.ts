@@ -15,7 +15,7 @@ import type {
   WorkspaceFileEntry,
   WorkspaceFilesResponse,
 } from '../../shared/types';
-import { execFileAsync, execGit as git, findBinary, invocation } from './drivers/process';
+import { childEnvironment, execFileAsync, execGit as git, findBinary, invocation, windowsPowerShell } from './drivers/process';
 import { spawn } from 'node:child_process';
 
 const MAX_BYTES = 200_000;
@@ -346,12 +346,12 @@ export async function pickNativeFolder(initialDir?: string): Promise<string | nu
     'if ($res -eq [System.Windows.Forms.DialogResult]::OK) { Write-Output $dlg.SelectedPath }',
   ].join('; ');
   activeNativePicker = execFileAsync(
-    'powershell.exe',
+    windowsPowerShell(),
     ['-NoProfile', '-STA', '-Command', psScript],
     {
       windowsHide: false,
       timeout: 120_000,
-      env: { ...process.env, NM_PICK_START_DIR: start },
+      env: { ...childEnvironment(), NM_PICK_START_DIR: start },
     },
   )
     .then(({ stdout }) => {
@@ -430,6 +430,7 @@ export async function openInLocalEditor(
     const directExe = resolveDirectEditorExe(cmd, bin);
     if (directExe) {
       const child = spawn(directExe, [target], {
+        env: childEnvironment(),
         detached: true,
         stdio: 'ignore',
         windowsHide: true,
@@ -445,7 +446,7 @@ export async function openInLocalEditor(
       windowsHide: true,
       shell: false,
       windowsVerbatimArguments: invoked.verbatim,
-      env: process.platform === 'win32' ? { ...process.env, NoDefaultCurrentDirectoryInExePath: '1' } : process.env,
+      env: childEnvironment(),
     });
     child.unref();
     return { editor: cmd };
@@ -453,6 +454,7 @@ export async function openInLocalEditor(
   if (process.platform === 'win32') {
     const explorer = join(process.env.SystemRoot ?? 'C:\\Windows', 'explorer.exe');
     const child = spawn(explorer, [fileRel ? `/select,${target}` : target], {
+      env: childEnvironment(),
       detached: true,
       stdio: 'ignore',
       shell: false,

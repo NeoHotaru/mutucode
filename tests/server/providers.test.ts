@@ -1,15 +1,17 @@
+import { once } from 'node:events';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ALL_PROVIDER_IDS, type ToolActivity } from '../../shared/types';
 import { runAcpTurn } from '../../server/src/drivers/acp';
 import { probeOpenAiModels, runDeepSeekTurn } from '../../server/src/drivers/deepseek';
 import { formatDiagnosticMarkdown, getProviderDiagnostic, scrubSecrets } from '../../server/src/drivers/diagnostics';
 import { getProviderCatalog, providerCommand } from '../../server/src/drivers/index';
 import { AgentOutput } from '../../server/src/drivers/output';
-import { setProviderApiConfig } from '../../server/src/drivers/secrets';
+import { getProviderApiConfig, setProviderApiConfig } from '../../server/src/drivers/secrets';
+import { childEnvironment, spawnProvider } from '../../server/src/drivers/process';
 import { getProviderSetupCoverage } from '../../server/src/drivers/setup';
 
 describe('17-Provider Contract & Protocol Suite', () => {
@@ -140,7 +142,11 @@ rl.on('line', async (line) => {
         id: 900,
         method: 'session/request_permission',
         params: {
-          toolCall: { kind: 'edit', title: 'Edit app.ts' },
+          sessionId: process.argv.includes('wrong-session') ? 'different-session' : msg.params.sessionId,
+          toolCall: { kind: process.argv.includes('execute') ? 'execute' : 'edit',
+            title: 'Edit app.ts', locations: process.argv.includes('no-locations') ? [] : [
+              { path: process.argv.includes('outside-workspace') ? '../other/app.ts' : 'src/app.ts' },
+            ] },
           options: [
             { optionId: 'allow-1', kind: 'allow_once' },
             { optionId: 'reject-1', kind: 'reject_once' },
@@ -201,6 +207,16 @@ rl.on('line', async (line) => {
     expect(out2).toContain('perm=allow-1');
     expect(out2).toContain('models=claude-sonnet-4.5');
     expect(out2).toContain('loaded=acp-sess-1');
+
+    for (const fixture of ['execute', 'no-locations', 'outside-workspace', 'wrong-session']) {
+      let output = '';
+      await runAcpTurn(process.execPath, [fakeAcpScript, fixture], {
+        member: { id: 'm1', provider: 'kiro', model: 'default', label: 'Kiro' },
+        cwd: dir, prompt: 'Check policy', permissionMode: 'workspace',
+        signal: new AbortController().signal, onDelta: (chunk) => { output += chunk; },
+      });
+      expect(output).toContain('perm=reject-1');
+    }
 
     const prompts: string[] = [];
     await expect(runAcpTurn(process.execPath, [fakeAcpScript, 'no-plan'], {
@@ -269,7 +285,17 @@ rl.on('line', async (line) => {
       if (prevDataDir === undefined) delete process.env.NODEMESH_DATA_DIR;
       else process.env.NODEMESH_DATA_DIR = prevDataDir;
     });
-    setProviderApiConfig('deepseek', { apiKey: 'sk-test-key', baseUrl });
+    const secretsFile = join(dir, 'provider_secrets.json');
+    await writeFile(secretsFile, JSON.stringify({ deepseek: { apiKey: 'sk-test-key', baseUrl } }));
+    expect(getProviderApiConfig('deepseek').apiKey).toBe('sk-test-key');
+    if (process.platform === 'win32') {
+      const saved = await readFile(secretsFile, 'utf8');
+      expect(saved).not.toContain('sk-test-key');
+      expect(JSON.parse(saved).deepseek.protectedApiKey).toMatch(/^[A-Za-z0-9+/=]+$/);
+      setProviderApiConfig('deepseek', { apiKey: 'rotated-fixture-key', baseUrl });
+      expect(await readFile(secretsFile, 'utf8')).not.toContain('rotated-fixture-key');
+      expect(getProviderApiConfig('deepseek').apiKey).toBe('rotated-fixture-key');
+    }
     expect(() => setProviderApiConfig('deepseek', { baseUrl: 'https://example.invalid' })).toThrow('Enter the API key');
     expect(() => setProviderApiConfig('deepseek', { baseUrl: 'http://example.invalid' })).toThrow('require HTTPS');
 
@@ -278,6 +304,7 @@ rl.on('line', async (line) => {
     const acts: ToolActivity[] = [];
     const r1 = await runDeepSeekTurn({
       member: { id: 'ds1', provider: 'deepseek', model: 'deepseek-v4-pro', effort: 'max', label: 'DeepSeek' },
+      sessionOwner: { canvasId: 'canvas-a', nodeId: 'node-a' },
       cwd: dir,
       prompt: 'Read hello.txt',
       permissionMode: 'plan',
@@ -309,6 +336,54 @@ rl.on('line', async (line) => {
     expect(fastOut).toBe('Fast non-thinking answer');
     expect(receivedBodies[2].thinking).toEqual({ type: 'disabled' });
     expect(receivedBodies[2].reasoning_effort).toBeUndefined();
+
+    const followup = {
+      member: { id: 'ds1', provider: 'deepseek', model: 'deepseek-v4-pro', effort: 'none', label: 'DeepSeek', sessionId: r1.sessionId },
+      sessionOwner: { canvasId: 'canvas-a', nodeId: 'node-a' },
+      cwd: dir, prompt: 'Next', permissionMode: 'plan', signal: new AbortController().signal, onDelta: () => {},
+    } as const;
+    expect((await runDeepSeekTurn(followup)).sessionId).toBe(r1.sessionId);
+    expect(JSON.stringify(receivedBodies.at(-1)?.messages)).toContain('Read hello.txt');
+    for (const request of [
+      { ...followup, sessionOwner: { canvasId: 'canvas-b', nodeId: 'node-a' } },
+      { ...followup, sessionOwner: { canvasId: 'canvas-a', nodeId: 'node-b' } },
+      { ...followup, member: { ...followup.member, id: 'ds3' } },
+      followup,
+    ]) {
+      const override = request === followup ? { apiKey: 'new-fixture-identity', baseUrl } : undefined;
+      expect((await runDeepSeekTurn(request, override)).sessionId).not.toBe(r1.sessionId);
+      expect(JSON.stringify(receivedBodies.at(-1)?.messages)).not.toContain('Read hello.txt');
+    }
+  }, 20_000);
+
+  it('passes only the runtime and selected provider environment to children', () => {
+    const env = {
+      PATH: 'fixture', HTTPS_PROXY: 'fixture-proxy', OPENAI_API_KEY: 'codex-fixture',
+      ANTHROPIC_API_KEY: 'claude-fixture', DEEPSEEK_API_KEY: 'deepseek-fixture',
+      GH_TOKEN: 'github-fixture', NODE_OPTIONS: 'fixture', DATABASE_URL: 'fixture',
+    };
+    expect(childEnvironment('codex', env)).toMatchObject({ PATH: 'fixture', HTTPS_PROXY: 'fixture-proxy', OPENAI_API_KEY: 'codex-fixture' });
+    expect(childEnvironment('codex', env)).not.toHaveProperty('ANTHROPIC_API_KEY');
+    expect(childEnvironment('claude', env)).not.toHaveProperty('OPENAI_API_KEY');
+    expect(childEnvironment('claude', env)).not.toHaveProperty('GH_TOKEN');
+    expect(childEnvironment('claude', env)).not.toHaveProperty('DATABASE_URL');
+    expect(childEnvironment('copilot', env)).toHaveProperty('GH_TOKEN');
+    expect(childEnvironment(undefined, env)).not.toHaveProperty('DEEPSEEK_API_KEY');
+    expect(childEnvironment(undefined, env)).not.toHaveProperty('NODE_OPTIONS');
+  });
+
+  it('starts a provider child without another provider’s credentials', async () => {
+    vi.stubEnv('OPENAI_API_KEY', 'codex-fixture');
+    vi.stubEnv('ANTHROPIC_API_KEY', 'claude-fixture');
+    try {
+      const child = spawnProvider(process.execPath, ['-p', '[process.env.OPENAI_API_KEY === "codex-fixture", Boolean(process.env.ANTHROPIC_API_KEY)].join(",")'], process.cwd(), 'codex');
+      let stdout = '';
+      child.stdout.setEncoding('utf8').on('data', (chunk: string) => { stdout += chunk; });
+      expect((await once(child, 'close'))[0]).toBe(0);
+      expect(stdout.trim()).toBe('true,false');
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('limits DeepSeek Workspace to regular files inside the real workspace', async () => {
@@ -321,6 +396,7 @@ rl.on('line', async (line) => {
     await writeFile(join(other, 'fixture.txt'), 'outside fixture');
     await symlink(other, join(cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
     await link(join(other, 'fixture.txt'), join(cwd, 'alias.txt'));
+    await writeFile(join(cwd, 'shared.txt'), 'First and second');
 
     const calls = [
       ['write_file', { path: 'nested/new.txt', content: 'local fixture' }],
@@ -333,9 +409,14 @@ rl.on('line', async (line) => {
     const server = createServer(async (req, res) => {
       let body = '';
       for await (const chunk of req) body += chunk;
-      payloads.push(JSON.parse(body));
-      const delta = payloads.length === 1 ? {
-        tool_calls: calls.map(([name, args], index) => ({
+      const payload = JSON.parse(body) as typeof payloads[number];
+      payloads.push(payload);
+      const term = payload.messages.find(({ role }) => role === 'user')?.content;
+      const pending = term === 'First' || term === 'second'
+        ? [['edit_file', { path: 'shared.txt', old_text: term, new_text: term.toUpperCase() }]] as const
+        : calls;
+      const delta = !payload.messages.some(({ role }) => role === 'tool') ? {
+        tool_calls: pending.map(([name, args], index) => ({
           index, id: `tool-${index}`, function: { name, arguments: JSON.stringify(args) },
         })),
       } : { content: 'Done.' };
@@ -362,6 +443,11 @@ rl.on('line', async (line) => {
     ]);
     expect(await readFile(join(other, 'fixture.txt'), 'utf8')).toBe('outside fixture');
     expect(await readFile(join(cwd, 'nested/new.txt'), 'utf8')).toBe('local fixture');
+    await Promise.all(['First', 'second'].map((word) => runDeepSeekTurn({
+      member: { id: word, provider: 'deepseek', model: 'deepseek-chat', label: 'DeepSeek' },
+      cwd, prompt: word, permissionMode: 'workspace', signal: new AbortController().signal, onDelta: () => {},
+    }, { apiKey: 'test-fixture', baseUrl })));
+    expect(await readFile(join(cwd, 'shared.txt'), 'utf8')).toBe('FIRST and SECOND');
   });
 
   it('parses stream-json & jsonl output streams across claude, codex, gemini/qwen, amp, droid, and opencode', () => {

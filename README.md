@@ -134,7 +134,9 @@ mutucode/
 - **Loopback-only binding (`127.0.0.1`).** The browser uses the UI's own origin for REST and WebSockets. Embedded previews run with an opaque origin. Remote images in model output open on click.
 - **Local storage.** MutuCode saves canvases, settings, and provider configuration in `~/.nodemesh/`. Prompts and tool results go to the selected provider when a node runs.
 - **Execution permissions.** DeepSeek Workspace mode has file tools. Shell commands require Full mode. Installed CLIs enforce their own sandbox and permission settings. Use trusted workspaces and check the selected CLI's permissions before running a node. Git worktrees separate working copies.
-- **API credentials.** Remote DeepSeek-compatible endpoints require HTTPS. Enter a key for a new endpoint. `DEEPSEEK_API_KEY` is used with the official DeepSeek endpoint when a stored key is absent.
+- **Agent handoffs.** Run the target node directly to approve handoffs into Full mode, a higher permission level, or a different workspace. Rework proposals that cross those boundaries wait for a user to request rework. Linked nodes can share prompt and tool output with their configured providers.
+- **Provider processes.** Child processes receive runtime variables and a short allowlist for the selected provider. ACP Workspace automatically approves supported file operations with verified workspace locations. An agent's own CLI and operating-system sandbox govern operations it runs directly.
+- **API credentials.** Remote DeepSeek-compatible endpoints require HTTPS. Enter a key for a new endpoint. `DEEPSEEK_API_KEY` is used with the official DeepSeek endpoint when a stored key is absent. Windows uses current-user DPAPI for saved keys and migrates legacy keys on first access. Other platforms use a local permission-restricted file.
 - **Diagnostics.** Automatic redaction covers common token formats and credential fields. Review diagnostic output before sharing it.
 
 ---

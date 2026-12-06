@@ -2,6 +2,7 @@ import type { AgentMember, PermissionMode, ToolActivity } from '../../../shared/
 
 export interface AgentRunRequest {
   member: AgentMember;
+  sessionOwner?: { canvasId: string; nodeId: string };
   cwd: string;
   prompt: string;
   permissionMode?: PermissionMode;

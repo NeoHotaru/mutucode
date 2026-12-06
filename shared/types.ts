@@ -343,6 +343,8 @@ export interface CanvasNodeData {
   worktreeBranch?: string;
   /** Execution permission tier for CLI agents (defaults to 'workspace', never 'full') */
   permissionMode?: PermissionMode;
+  lastRunPermissionMode?: PermissionMode;
+  lastRunWorkspace?: string;
   /** When true, upstream completion will never auto-start this node until the user runs it manually */
   manualTrigger?: boolean;
   /** Council settings (when kind === 'council') */
