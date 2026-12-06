@@ -17,6 +17,13 @@
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6.svg" alt="TypeScript" />
     <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19" />
   </p>
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/canvas-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/canvas-light.png" />
+    <img src="docs/screenshots/canvas-light.png" alt="MutuCode 1+3+1 多智能体 DAG 画布" width="100%" />
+  </picture>
+  <p><em>1 + 3 + 1 多智能体 DAG 拓扑画布 —— 架构群聊自动扇出到 3 个独立 Worktree 专项节点，最后汇聚审查交付（随 GitHub 深浅主题自动切换）</em></p>
 </div>
 
 ---
@@ -44,6 +51,11 @@
   - 设置 → 平台页面内置脱敏通信诊断报告复制与一键冒烟测试，排查 CLI 配置一目了然。
 - **极简现代界面 & 可切换应用图标**
   - 浅色 / 深色 / 跟随系统、6 套精选配色主题、设置内置 **多款应用图标实时切换**（侧栏 Logo + 浏览器 Favicon 同步更新），支持中 / 英 / 日三语。
+
+<div align="center">
+  <img src="docs/screenshots/council-debate.png" alt="MutuCode 多模型群聊辩论界面" width="100%" />
+  <p><em>多模型群聊辩论现场 —— Claude Sonnet 5.5、GPT-6.1-Sol、Gemini 4 Neon 与 DeepSeek 同屏互评收敛，支持中途排队/插话与长按拖动排序</em></p>
+</div>
 
 ---
 

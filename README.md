@@ -17,6 +17,13 @@
     <img src="https://img.shields.io/badge/TypeScript-5.7-3178C6.svg" alt="TypeScript" />
     <img src="https://img.shields.io/badge/React-19-61DAFB.svg" alt="React 19" />
   </p>
+  <br />
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/canvas-dark.png" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/screenshots/canvas-light.png" />
+    <img src="docs/screenshots/canvas-light.png" alt="MutuCode 1+3+1 Multi-Agent DAG Canvas" width="100%" />
+  </picture>
+  <p><em>1 + 3 + 1 Multi-Agent DAG Canvas — Architecture Council fanning out to isolated specialist worktrees and converging into Final Review</em></p>
 </div>
 
 ---
@@ -44,6 +51,11 @@ Single-agent coding sessions suffer from blind spots and context drift. **MutuCo
   - Secret-scrubbed wire diagnostics and 1-click smoke tests per provider right inside **Settings → Providers**.
 - **Minimalist Workbench + Customizable Appearance**
   - Light / Dark / System themes, 6 curated palettes, customizable **App Icon Gallery** (live sidebar + browser tab favicon sync), and `EN / 中文 / 日本語` localization.
+
+<div align="center">
+  <img src="docs/screenshots/council-debate.png" alt="MutuCode Multi-Model Council Debate" width="100%" />
+  <p><em>Multi-Model Council Debate — Claude Sonnet 5.5, GPT-6.1-Sol, Gemini 4 Neon &amp; DeepSeek cross-reviewing in one thread with mid-run queue/steer and drag-to-reorder speaking order</em></p>
+</div>
 
 ---
 
