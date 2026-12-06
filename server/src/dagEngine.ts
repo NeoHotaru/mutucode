@@ -312,9 +312,11 @@ export class DagEngine {
   updateNode(canvas: CanvasDocument, node: CanvasNodeData, request: UpdateNodeRequest): void {
     const previousCwd = node.cwd;
     const previousWorktree = node.useWorktree;
+    const previousPermission = node.permissionMode ?? 'workspace';
     const previousMembers = node.members;
     Object.assign(node, request);
-    if (previousCwd !== node.cwd || previousWorktree !== node.useWorktree) {
+    if (previousCwd !== node.cwd || previousWorktree !== node.useWorktree
+      || previousPermission !== (node.permissionMode ?? 'workspace')) {
       node.members = node.members.map(({ sessionId: _, ...member }) => member);
     } else if (request.members) {
       node.members = request.members.map((member) => {
@@ -1328,7 +1330,8 @@ export class DagEngine {
       member.sessionId = result.sessionId ?? member.sessionId;
       const current = node.members.find(({ id, provider, model }) =>
         id === member.id && provider === member.provider && model === member.model);
-      if (current && this.baseDirectory(canvas, node) === config.cwd && node.useWorktree === config.useWorktree) {
+      if (current && this.baseDirectory(canvas, node) === config.cwd && node.useWorktree === config.useWorktree
+        && (node.permissionMode ?? 'workspace') === (config.permissionMode ?? 'workspace')) {
         current.sessionId = member.sessionId;
       }
       return (result.output ?? message.content).trim();

@@ -1,5 +1,5 @@
-import { existsSync, realpathSync } from 'node:fs';
-import { lstat, readdir, readFile, realpath, stat, unlink } from 'node:fs/promises';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { lstat, open, readdir, realpath, stat, unlink } from 'node:fs/promises';
 import { createConnection } from 'node:net';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -15,7 +15,7 @@ import type {
   WorkspaceFileEntry,
   WorkspaceFilesResponse,
 } from '../../shared/types';
-import { execFileAsync, findBinary, invocation } from './drivers/process';
+import { execFileAsync, execGit as git, findBinary, invocation } from './drivers/process';
 import { spawn } from 'node:child_process';
 
 const MAX_BYTES = 200_000;
@@ -33,21 +33,9 @@ const IGNORED_DIRS = new Set([
   '.venv',
 ]);
 
-function git(cwd: string, args: string[]): Promise<string> {
-  return execFileAsync('git', ['--literal-pathspecs', ...args], {
-    cwd,
-    env: { ...process.env, GIT_LITERAL_PATHSPECS: '1' },
-    windowsHide: true,
-    maxBuffer: 4 * 1024 * 1024,
-  }).then(({ stdout }) => stdout);
-}
-
 function isPathInsideRoot(root: string, candidate: string): boolean {
-  const isWin = process.platform === 'win32';
-  const r = isWin ? root.toLowerCase() : root;
-  const c = isWin ? candidate.toLowerCase() : candidate;
-  const prefix = r.endsWith(sep) ? r : `${r}${sep}`;
-  return c === r || c.startsWith(prefix);
+  const prefix = root.endsWith(sep) ? root : `${root}${sep}`;
+  return candidate === root || candidate.startsWith(prefix);
 }
 
 /** Resolve a user/model-supplied path safely inside rootDir; returns null if it escapes or uses git pathspec magic. */
@@ -58,21 +46,23 @@ export function resolveInside(rootDir: string, relOrAbs: string): { abs: string;
   const root = resolve(rootDir);
   const candidate = isAbsolute(relOrAbs) ? resolve(relOrAbs) : resolve(root, relOrAbs || '.');
   const rel = relative(root, candidate);
-  if (rel.startsWith('..') || isAbsolute(rel)) return null;
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
   const normalizedRel = rel.split(sep).join('/');
   if (normalizedRel.startsWith(':')) return null;
+  if (process.platform === 'win32' && normalizedRel.split('/').some((part) =>
+    /[:*?"<>|\x00-\x1f]|[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part))) return null;
   return { abs: candidate, rel: normalizedRel };
 }
 
 /** Verify via lstat + realpath that no symlink or Windows junction escapes rootDir. */
-async function assertRealPathInside(
+export async function assertRealPathInside(
   rootDir: string,
   absTarget: string,
-  allowMissingLeaf = false,
+  allowMissing: false | 'leaf' | 'parents' = false,
 ): Promise<string> {
   const realRoot = await realpath(rootDir);
   const rel = relative(resolve(rootDir), absTarget);
-  if (rel.startsWith('..') || isAbsolute(rel)) {
+  if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
     throw new Error('Path escapes workspace.');
   }
   // Walk each segment inside rootDir to catch symlinks and Windows directory junctions
@@ -84,29 +74,20 @@ async function assertRealPathInside(
       try {
         const st = await lstat(cur);
         if (st.isSymbolicLink()) {
-          throw new Error('Symbolic links and junctions cannot be accessed outside the workspace.');
+          throw new Error('Symbolic links and junctions are blocked in workspace paths.');
         }
       } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && allowMissingLeaf && i === parts.length - 1) {
-          break;
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT'
+          && (allowMissing === 'parents' || (allowMissing === 'leaf' && i === parts.length - 1))) {
+          const realParent = await realpath(dirname(cur));
+          if (!isPathInsideRoot(realRoot, realParent)) throw new Error('Path escapes workspace.');
+          return join(realParent, ...parts.slice(i));
         }
         throw err;
       }
     }
   }
-  let realTarget: string;
-  try {
-    realTarget = await realpath(absTarget);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && allowMissingLeaf) {
-      const realParent = await realpath(dirname(absTarget));
-      if (!isPathInsideRoot(realRoot, realParent)) {
-        throw new Error('Path escapes workspace.');
-      }
-      return absTarget;
-    }
-    throw err;
-  }
+  const realTarget = await realpath(absTarget);
   if (!isPathInsideRoot(realRoot, realTarget)) {
     throw new Error('Path escapes workspace.');
   }
@@ -153,8 +134,8 @@ export async function getWorkspaceChanges(cwd: string): Promise<WorkspaceChanges
     }
   };
   await Promise.all([
-    git(root, ['diff', '--numstat']).then(addNumstat).catch(() => {}),
-    git(root, ['diff', '--cached', '--numstat']).then(addNumstat).catch(() => {}),
+    git(root, ['diff', '--no-ext-diff', '--no-textconv', '--numstat']).then(addNumstat).catch(() => {}),
+    git(root, ['diff', '--no-ext-diff', '--no-textconv', '--cached', '--numstat']).then(addNumstat).catch(() => {}),
   ]);
 
   const files: GitChangedFile[] = [];
@@ -199,15 +180,15 @@ export async function getWorkspaceDiff(cwd: string, fileRel: string): Promise<Wo
     throw new Error('Invalid file path.');
   }
   // Allow missing leaf (deleted tracked file), but still reject symlinks/junctions on any existing segment
-  await assertRealPathInside(root, safe.abs, true);
+  await assertRealPathInside(root, safe.abs, 'leaf');
 
   // Try git diff against HEAD first (covers both staged and unstaged changes)
   let diff = '';
   try {
-    diff = await git(root, ['diff', 'HEAD', '--', safe.rel]);
+    diff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', 'HEAD', '--', safe.rel]);
   } catch {
     try {
-      diff = await git(root, ['diff', '--', safe.rel]);
+      diff = await git(root, ['diff', '--no-ext-diff', '--no-textconv', '--', safe.rel]);
     } catch {
       diff = '';
     }
@@ -225,12 +206,11 @@ export async function getWorkspaceDiff(cwd: string, fileRel: string): Promise<Wo
 
   // Untracked or brand-new file: synthesize a unified diff preview
   try {
-    const buf = await readFile(safe.abs);
-    if (buf.subarray(0, 4096).includes(0)) {
+    const { binary, content, truncated } = await readWorkspaceFile(root, safe.rel);
+    if (binary) {
       return { path: safe.rel, status: '?', diff: '(Binary file)' };
     }
-    const text = buf.subarray(0, MAX_BYTES).toString('utf8');
-    const lines = text.split(/\r?\n/);
+    const lines = content.split(/\r?\n/);
     const synthetic = [
       `--- /dev/null`,
       `+++ b/${safe.rel}`,
@@ -241,7 +221,7 @@ export async function getWorkspaceDiff(cwd: string, fileRel: string): Promise<Wo
       path: safe.rel,
       status: '?',
       diff: synthetic,
-      truncated: buf.length > MAX_BYTES,
+      truncated,
     };
   } catch {
     return { path: safe.rel, status: 'M', diff: '' };
@@ -291,10 +271,16 @@ export async function readWorkspaceFile(cwd: string, fileRel: string): Promise<W
   if (!safe || !safe.rel) throw new Error('File path escapes workspace.');
   const realAbs = await assertRealPathInside(root, safe.abs);
 
-  const info = await stat(realAbs);
-  if (info.isDirectory()) throw new Error('Path is a directory.');
-
-  const buf = await readFile(realAbs);
+  if (!(await stat(realAbs)).isFile()) throw new Error('Path is not a regular file.');
+  const handle = await open(realAbs, 'r');
+  let buf: Buffer;
+  try {
+    const buffer = Buffer.alloc(MAX_BYTES + 1);
+    const { bytesRead } = await handle.read({ buffer });
+    buf = buffer.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
   const binary = buf.subarray(0, 4096).includes(0);
   if (binary) {
     return { path: safe.rel, content: '', truncated: false, binary: true };
@@ -383,23 +369,21 @@ export async function revertWorkspaceFile(cwd: string, fileRel: string): Promise
   const root = resolve(cwd);
   const safe = resolveInside(root, fileRel);
   if (!safe || !safe.rel) throw new Error('File path escapes workspace.');
-  await assertRealPathInside(root, safe.abs, true);
+  const target = await assertRealPathInside(root, safe.abs, 'leaf');
+  const existing = await lstat(target).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== 'ENOENT') throw error;
+  });
+  if (existing && !existing.isFile()) throw new Error('Select a regular file to revert.');
 
-  // Check if file is tracked in git (with --literal-pathspecs via git())
-  let tracked = false;
-  try {
-    await git(root, ['ls-files', '--error-unmatch', '--', safe.rel]);
-    tracked = true;
-  } catch {
-    tracked = false;
-  }
-
-  if (tracked) {
+  const tracked = (await git(root, ['ls-files', '-z', '--', safe.rel])).split('\0').filter(Boolean);
+  if (tracked.length) {
+    const gitPath = (name: string) => process.platform === 'win32' ? name.toLowerCase() : name;
+    if (tracked.some((name) => gitPath(name) !== gitPath(safe.rel))) {
+      throw new Error('Select a single file to revert.');
+    }
     await git(root, ['checkout', 'HEAD', '--', safe.rel]);
   } else {
-    // Re-verify real path exists strictly inside workspace with no symlink/junction before unlinking
-    const realAbs = await assertRealPathInside(root, safe.abs, false);
-    await unlink(realAbs);
+    await unlink(await assertRealPathInside(root, safe.abs));
   }
 }
 
@@ -503,7 +487,7 @@ export async function detectLocalDevPorts(): Promise<PreviewPortInfo[]> {
   return results.filter((x): x is PreviewPortInfo => x !== null);
 }
 
-/** Check whether a URL is reachable and allows iframe embedding (X-Frame-Options / CSP frame-ancestors). */
+/** Probe local development servers. External pages are loaded by the browser directly. */
 export async function probePreviewUrl(rawUrl: string): Promise<PreviewProbeResult> {
   let parsed: URL;
   try {
@@ -514,11 +498,13 @@ export async function probePreviewUrl(rawUrl: string): Promise<PreviewProbeResul
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     return { url: rawUrl, reachable: false, embeddable: false, reason: 'Only http:// and https:// URLs are supported.' };
   }
+  if (!['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname) || parsed.username || parsed.password) {
+    return { url: rawUrl, reachable: false, embeddable: false, reason: 'Server-side probes are limited to loopback URLs.' };
+  }
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3500);
   try {
-    const res = await fetch(parsed.toString(), { method: 'HEAD', redirect: 'follow', signal: controller.signal })
-      .catch(() => fetch(parsed.toString(), { method: 'GET', redirect: 'follow', signal: controller.signal }));
+    const res = await fetch(parsed, { method: 'HEAD', redirect: 'manual', signal: controller.signal });
     const xfo = (res.headers.get('x-frame-options') ?? '').toLowerCase();
     const csp = (res.headers.get('content-security-policy') ?? '').toLowerCase();
     const xfoBlocks = xfo.includes('deny') || xfo.includes('sameorigin');
@@ -583,7 +569,8 @@ export function resolveSafeImagePath(
 
   let realAbs: string;
   try {
-    realAbs = realpathSync(abs);
+    realAbs = realpathSync.native(abs);
+    if (!statSync(realAbs).isFile()) return null;
   } catch {
     return null;
   }
@@ -605,7 +592,7 @@ export function resolveSafeImagePath(
   for (const r of rawRoots) {
     if (!r) continue;
     try {
-      realRoots.push(realpathSync(resolve(r)));
+      realRoots.push(realpathSync.native(resolve(r)));
     } catch {
       realRoots.push(resolve(r));
     }

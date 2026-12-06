@@ -1,4 +1,5 @@
 import { createReadStream } from 'node:fs';
+import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import { ALL_PROVIDER_IDS, type AgentMember, type AppSettings, type CanvasDocument, type CouncilMode, type NodeKind, type PermissionMode, type ProviderId } from '../../shared/types';
 import { ApiError, DagEngine } from './dagEngine';
@@ -207,9 +208,8 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
   api.get('/preview/ports', async (_req, res) => {
     res.json({ ports: await detectLocalDevPorts() });
   });
-  api.get('/preview/probe', async (req, res) => {
-    const url = typeof req.query.url === 'string' ? req.query.url.trim() : '';
-    if (!url) throw new ApiError(400, 'url query parameter is required.');
+  api.post('/preview/probe', async (req, res) => {
+    const url = nonempty(json(req).url, 'url').trim();
     res.json(await probePreviewUrl(url));
   });
   api.get('/extensions', (req, res) => {
@@ -218,7 +218,7 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
       : settingsStore.get().defaultWorkspaceDir;
     res.json(discoverExtensions(workspaceDir));
   });
-  api.get('/media', (req, res) => {
+  api.get('/media', async (req, res) => {
     const rawPath = typeof req.query.path === 'string' ? req.query.path : '';
     const baseCwd = typeof req.query.cwd === 'string' && req.query.cwd.trim() ? req.query.cwd.trim() : undefined;
     if (!rawPath) throw new ApiError(400, 'path query parameter is required.');
@@ -234,10 +234,10 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
     if (!resolved) throw new ApiError(404, 'Image not found or outside allowed workspace/media directories.');
     res.setHeader('Content-Type', resolved.mimeType);
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'; sandbox");
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader('Cache-Control', 'private, max-age=300');
-    createReadStream(resolved.absPath).pipe(res);
+    await pipeline(createReadStream(resolved.absPath), res);
   });
 
   api.get('/providers', async (req, res) => {

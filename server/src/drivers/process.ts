@@ -1,7 +1,7 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { accessSync, constants, readFileSync, readdirSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { basename, delimiter, dirname, extname, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, extname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout as delay } from 'node:timers/promises';
 
@@ -48,6 +48,7 @@ export function findBinary(command: string): string | undefined {
   ];
   const seen = new Set<string>();
   for (const dir of dirs) {
+    if (!isAbsolute(dir)) continue;
     const key = windows ? dir.toLowerCase() : dir;
     if (seen.has(key)) continue;
     seen.add(key);
@@ -105,6 +106,20 @@ export function invocation(binaryPath: string, args: string[]) {
   const command = argv.map((arg) => `"${arg.replace(/\\+$/, '$&$&')}"`).join(' ');
   const cmdExe = join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'cmd.exe');
   return { executable: cmdExe, args: ['/d', '/v:off', '/s', '/c', `"${command}"`], verbatim: true };
+}
+
+export async function execGit(cwd: string, args: string[]): Promise<string> {
+  const binary = findBinary('git');
+  if (!binary) throw Object.assign(new Error('Git was not found on PATH.'), { code: 'ENOENT' });
+  const command = invocation(binary, ['-c', 'core.fsmonitor=false', '--literal-pathspecs', ...args]);
+  const { stdout } = await execFileAsync(command.executable, command.args, {
+    cwd,
+    windowsHide: true,
+    windowsVerbatimArguments: command.verbatim,
+    timeout: 30_000,
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  return stdout;
 }
 
 export function spawnProvider(binary: string, args: string[], cwd: string) {

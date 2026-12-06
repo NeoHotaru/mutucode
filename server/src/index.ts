@@ -22,7 +22,7 @@ export interface NodeMeshServerOptions {
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]']);
 
 function localHost(hostHeader: string | undefined): boolean {
-  if (!hostHeader) return false;
+  if (!hostHeader || !/^(?:localhost|127\.0\.0\.1|\[::1\])(?::\d{1,5})?$/i.test(hostHeader)) return false;
   try {
     const { hostname } = new URL(`http://${hostHeader}`);
     return LOOPBACK_HOSTS.has(hostname);
@@ -31,26 +31,18 @@ function localHost(hostHeader: string | undefined): boolean {
   }
 }
 
-function createAllowedOriginChecker(getServerPort: () => number | undefined) {
+function createAllowedOriginChecker() {
   const extraOrigins = new Set(
     (process.env.MUTUCODE_ALLOWED_ORIGINS ?? process.env.NODEMESH_ALLOWED_ORIGINS ?? '')
       .split(',')
-      .map((s) => s.trim().toLowerCase())
+      .map((s) => s.trim())
       .filter(Boolean),
   );
-  const uiPorts = new Set<string>(['4173', '4174']);
-  if (process.env.PORT && /^\d+$/.test(process.env.PORT)) uiPorts.add(process.env.PORT);
-
-  return (origin: string | undefined): boolean => {
-    if (!origin) return true;
-    if (extraOrigins.has(origin.toLowerCase())) return true;
+  return (origin: string, host: string | undefined): boolean => {
     try {
       const parsed = new URL(origin);
-      if (!['http:', 'https:'].includes(parsed.protocol)) return false;
-      if (!LOOPBACK_HOSTS.has(parsed.hostname)) return false;
-      const boundPort = getServerPort();
-      const port = parsed.port || (parsed.protocol === 'https:' ? '443' : '80');
-      return uiPorts.has(port) || (boundPort !== undefined && port === String(boundPort));
+      if (parsed.origin !== origin || !['http:', 'https:'].includes(parsed.protocol)) return false;
+      return extraOrigins.has(origin) || parsed.origin === new URL(`http://${host}`).origin;
     } catch {
       return false;
     }
@@ -60,16 +52,19 @@ function createAllowedOriginChecker(getServerPort: () => number | undefined) {
 export function createNodeMeshServer(options: NodeMeshServerOptions = {}) {
   const app = express();
   const server = createServer(app);
-  const getBoundPort = () => {
-    const addr = server.address();
-    return typeof addr === 'object' && addr ? addr.port : undefined;
+  const isAllowedOrigin = createAllowedOriginChecker();
+  const allowsRequest = (req: IncomingMessage) => {
+    const { host, origin } = req.headers;
+    const site = req.headers['sec-fetch-site'];
+    if (!localHost(host) || site === 'cross-site') return false;
+    if (origin !== undefined) return isAllowedOrigin(origin, host);
+    return site === undefined || site === 'same-origin' || site === 'none';
   };
-  const isAllowedOrigin = createAllowedOriginChecker(getBoundPort);
   const wss = new WebSocketServer({
     server,
     path: '/ws',
-    verifyClient: ({ origin, req }: { origin?: string; req: IncomingMessage }) =>
-      isAllowedOrigin(origin) && localHost(req.headers.host),
+    verifyClient: ({ req }: { req: IncomingMessage }) => allowsRequest(req),
+    maxPayload: 64 * 1024,
   });
   wss.on('connection', (socket) => socket.on('error', () => socket.terminate()));
   const store = new CanvasStore(options.dataDir);
@@ -84,19 +79,27 @@ export function createNodeMeshServer(options: NodeMeshServerOptions = {}) {
   const engine = new DagEngine(store, options.driver ?? new CliAgentDriver(), broadcast, () => settings.get());
 
   app.disable('x-powered-by');
-  app.use('/api', (req, res, next) => {
+  app.use((_req, res, next) => {
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    const secFetchSite = req.get('sec-fetch-site');
-    if (secFetchSite === 'cross-site') {
-      next(new ApiError(403, 'Cross-site requests to MutuCode are blocked.'));
+    next();
+  });
+  app.use('/api', (req, res, next) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (!allowsRequest(req)) {
+      next(new ApiError(403, 'Only MutuCode local UI origins can access this API.'));
       return;
     }
-    const allowed = isAllowedOrigin(req.get('origin')) && localHost(req.get('host'));
-    next(allowed ? undefined : new ApiError(403, 'Only MutuCode local UI origins can access this API.'));
+    const contentType = req.get('content-type')?.split(';', 1)[0].trim().toLowerCase();
+    if (req.method === 'POST' && contentType !== 'application/json') {
+      next(new ApiError(415, 'POST requests to the API require application/json.'));
+      return;
+    }
+    next();
   });
-  app.use('/api', cors({
-    origin: (origin, callback) => callback(null, isAllowedOrigin(origin)),
-  }));
+  // The request gate also handles CORS preflights before reaching this middleware.
+  app.use('/api', cors({ origin: true }));
   app.use('/api', express.json({ limit: '8mb' }), createApi(engine, settings));
   app.use('/api', (_req, _res, next) => { next(new ApiError(404, 'Endpoint not found.')); });
 

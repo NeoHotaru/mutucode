@@ -1,6 +1,7 @@
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -10,6 +11,7 @@ import { CliAgentDriver, foldCursorModels, providerCommand } from '../../server/
 import { runAcpTurn } from '../../server/src/drivers/acp';
 import { runDeepSeekTurn } from '../../server/src/drivers/deepseek';
 import { AgentOutput } from '../../server/src/drivers/output';
+import { execGit } from '../../server/src/drivers/process';
 import { createNodeMeshServer, type AgentDriver, type AgentRunRequest } from '../../server/src/index';
 import { CanvasStore } from '../../server/src/store';
 
@@ -35,7 +37,8 @@ describe('NodeMesh API and WebSocket', () => {
   async function request<T>(method: string, path: string, body?: unknown) {
     const response = await fetch(`${base}/api${path}`, {
       method,
-      ...(body === undefined ? {} : { headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
+      headers: body !== undefined || method === 'POST' ? { 'Content-Type': 'application/json' } : undefined,
+      body: body === undefined ? undefined : JSON.stringify(body),
     });
     return { status: response.status, body: await response.json() as T };
   }
@@ -399,14 +402,28 @@ describe('NodeMesh API and WebSocket', () => {
     expect(rogueOrigin.status).toBe(403);
     expect(rogueOrigin.headers.get('access-control-allow-origin')).not.toBe('*');
 
-    // Allowed NodeMesh UI origin (4173) succeeds with exact echoed ACAO (never *)
-    const uiOrigin = await fetch(`${base}/api/canvases`, { headers: { Origin: 'http://127.0.0.1:4173' } });
+    // Both Vite's proxy and the production UI preserve the browser's Host.
+    const uiOrigin = await fetch(`${base}/api/canvases`, { headers: { Origin: base, 'Sec-Fetch-Site': 'same-origin' } });
     expect(uiOrigin.status).toBe(200);
-    expect(uiOrigin.headers.get('access-control-allow-origin')).toBe('http://127.0.0.1:4173');
+    expect(uiOrigin.headers.get('access-control-allow-origin')).toBe(base);
+    expect(uiOrigin.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+    expect(uiOrigin.headers.get('cache-control')).toBe('no-store');
 
     // Cross-site GET without Origin (e.g. <img> / no-cors fetch) is blocked via Sec-Fetch-Site
     const crossSite = await fetch(`${base}/api/canvases`, { headers: { 'Sec-Fetch-Site': 'cross-site' } });
     expect(crossSite.status).toBe(403);
+    const sameSite = await fetch(`${base}/api/canvases`, { headers: { 'Sec-Fetch-Site': 'same-site' } });
+    expect(sameSite.status).toBe(403);
+    const sandboxed = await fetch(`${base}/api/canvases`, { headers: { Origin: 'null' } });
+    expect(sandboxed.status).toBe(403);
+    const legacyForm = await fetch(`${base}/api/settings/reset`, { method: 'POST', body: new URLSearchParams() });
+    expect(legacyForm.status).toBe(415);
+
+    const wsUrl = `${base.replace('http', 'ws')}/ws`;
+    const foreignSocket = new WebSocket(wsUrl, { origin: 'http://127.0.0.1:4173' });
+    await expect(once(foreignSocket, 'open')).rejects.toThrow(/401/);
+    socket = new WebSocket(wsUrl, { origin: base });
+    await once(socket, 'open');
 
     // Git pathspec magic is rejected on diff & revert
     expect((await request('GET', `${canvasPath()}/workspace/diff?file=${encodeURIComponent(':(top)secret.txt')}`)).status).toBe(400);
@@ -419,6 +436,49 @@ describe('NodeMesh API and WebSocket', () => {
       members: [{ id: 'm1', provider: 'codex', model: 'gpt-5', effort: 'high"\nsandbox="off', label: 'Bad' }],
     });
     expect(badMember.status).toBe(400);
+  });
+
+  it('only accepts explicit loopback preview probes and leaves redirects to the browser', async () => {
+    const paths: string[] = [];
+    const preview = createServer((req, res) => {
+      paths.push(`${req.method} ${req.url}`);
+      res.writeHead(302, { Location: '/later' }).end();
+    });
+    preview.listen(0, '127.0.0.1');
+    await once(preview, 'listening');
+    const url = `http://127.0.0.1:${(preview.address() as { port: number }).port}/page`;
+    try {
+      expect((await request('GET', `/preview/probe?url=${encodeURIComponent(url)}`)).status).toBe(404);
+      expect((await request('POST', '/preview/probe', { url: 'https://example.invalid' })).body)
+        .toMatchObject({ reachable: false, embeddable: false });
+      expect((await request('POST', '/preview/probe', { url })).body)
+        .toMatchObject({ reachable: true, status: 302 });
+      expect(paths).toEqual(['HEAD /page']);
+    } finally {
+      await new Promise<void>((resolve) => preview.close(() => resolve()));
+    }
+  });
+
+  it('preserves a file when Git cannot verify tracking status', async () => {
+    const fixture = await mkdtemp(join(tmpdir(), 'mutucode-revert-'));
+    try {
+      const file = join(fixture, 'draft.txt');
+      await writeFile(file, 'Keep this draft');
+      expect((await request('PATCH', canvasPath(), { workspaceDir: fixture })).status).toBe(200);
+      const revert = () => request('POST', `${canvasPath()}/workspace/revert`, { file: 'draft.txt' });
+      expect((await revert()).status).toBe(400);
+      expect(await readFile(file, 'utf8')).toBe('Keep this draft');
+
+      await execGit(fixture, ['init', '-q']);
+      await execGit(fixture, ['add', 'draft.txt']);
+      await execGit(fixture, ['-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'Fixture']);
+      await writeFile(file, 'Temporary edit');
+      expect((await revert()).status).toBe(200);
+      expect(await readFile(file, 'utf8')).toBe('Keep this draft');
+    } finally {
+      await rm(fixture, { recursive: true, force: true });
+    }
   });
 });
 

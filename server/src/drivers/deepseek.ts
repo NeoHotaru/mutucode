@@ -1,12 +1,12 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import type { ActivityKind, PermissionMode, ProviderModelOption, ToolActivity } from '../../../shared/types';
-import { listWorkspaceFiles, readWorkspaceFile, resolveInside } from '../workspace';
+import { assertRealPathInside, listWorkspaceFiles, readWorkspaceFile, resolveInside } from '../workspace';
 import { recordProviderDiagnostic } from './diagnostics';
 import { killProcessTree } from './process';
-import { getProviderApiConfig } from './secrets';
+import { getProviderApiConfig, normalizeApiBaseUrl } from './secrets';
 import type { AgentRunRequest, AgentRunResult } from './types';
 
 interface ChatMessage {
@@ -22,20 +22,20 @@ interface ChatMessage {
   name?: string;
 }
 
-const sessions = new Map<string, ChatMessage[]>();
+const sessions = new Map<string, { scope: string; messages: ChatMessage[] }>();
 const MAX_SESSIONS = 40;
 const MAX_TOOL_ROUNDS = 16;
 
-function saveSession(id: string, messages: ChatMessage[]): void {
+function saveSession(id: string, scope: string, messages: ChatMessage[]): void {
   if (sessions.size >= MAX_SESSIONS && !sessions.has(id)) {
     const oldest = sessions.keys().next().value;
     if (oldest) sessions.delete(oldest);
   }
-  sessions.set(id, messages.slice(-60));
+  sessions.set(id, { scope, messages: messages.slice(-60) });
 }
 
 function endpointUrl(baseUrl: string, path: string): string {
-  const clean = baseUrl.replace(/\/+$/, '');
+  const clean = normalizeApiBaseUrl(baseUrl, 'https://api.deepseek.com');
   return clean.endsWith('/v1') ? `${clean}${path}` : `${clean}/v1${path}`;
 }
 
@@ -74,11 +74,12 @@ export async function probeOpenAiModels(baseUrl: string, apiKey: string): Promis
   try {
     const res = await fetch(endpointUrl(baseUrl, '/models'), {
       headers: { Authorization: `Bearer ${apiKey}` },
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      throw new Error(`API returned ${res.status}${body ? `: ${body.slice(0, 200)}` : ''}`);
+      await res.body?.cancel();
+      throw new Error(`API returned HTTP ${res.status}.`);
     }
     const json = (await res.json()) as { data?: Array<{ id?: string }> };
     const list = Array.isArray(json.data) ? json.data : [];
@@ -169,25 +170,50 @@ const WRITE_TOOLS = [
       },
     },
   },
-  {
-    type: 'function',
-    function: {
-      name: 'run_command',
-      description: 'Run a shell command inside the workspace directory and return stdout/stderr.',
-      parameters: {
-        type: 'object',
-        required: ['command'],
-        properties: { command: { type: 'string', description: 'Command to run in workspace' } },
-      },
-    },
-  },
 ];
 
-const IGNORED_SEARCH_DIRS = new Set(['.git', 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__']);
+const SHELL_TOOL = {
+  type: 'function',
+  function: {
+    name: 'run_command',
+    description: 'Run a shell command with full local access, starting in the workspace directory.',
+    parameters: {
+      type: 'object',
+      required: ['command'],
+      properties: { command: { type: 'string', description: 'Command to run in workspace' } },
+    },
+  },
+};
+
+const PROTECTED_DIRS = new Set(['.git', '.nodemesh-worktrees']);
+const IGNORED_SEARCH_DIRS = new Set([...PROTECTED_DIRS, 'node_modules', 'dist', 'build', '.next', '.venv', '__pycache__']);
+
+function workspaceToolPath(cwd: string, input: string) {
+  const safe = resolveInside(cwd, input);
+  if (!safe || safe.rel.split('/').some((part) => PROTECTED_DIRS.has(part.toLowerCase()))) {
+    throw new Error('Path must be inside the workspace and outside its Git metadata and managed worktrees.');
+  }
+  return safe;
+}
+
+async function workspaceWritePath(cwd: string, target: string, create: boolean): Promise<string> {
+  const safe = workspaceToolPath(cwd, target);
+  if (!safe.rel) throw new Error('Select a workspace file.');
+  const path = await assertRealPathInside(cwd, safe.abs, create ? 'parents' : false);
+  if (create) await mkdir(dirname(path), { recursive: true });
+  const verified = await assertRealPathInside(cwd, safe.abs, create ? 'leaf' : false);
+  try {
+    const existing = await lstat(verified);
+    if (!existing.isFile() || existing.nlink > 1) throw new Error('Only regular workspace files without hard links can be edited.');
+  } catch (error) {
+    if (!create || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+  }
+  return verified;
+}
 
 async function searchWorkspace(cwd: string, query: string, relDir = ''): Promise<string> {
-  const safe = resolveInside(cwd, relDir || '.');
-  if (!safe) return 'Error: directory escapes workspace.';
+  const safe = workspaceToolPath(cwd, relDir || '.');
+  const root = await assertRealPathInside(cwd, safe.abs);
   const needle = query.toLowerCase();
   const hits: string[] = [];
 
@@ -201,17 +227,18 @@ async function searchWorkspace(cwd: string, query: string, relDir = ''): Promise
     }
     for (const entry of entries) {
       if (hits.length >= 40) return;
-      if (entry.isSymbolicLink()) continue;
+      if (PROTECTED_DIRS.has(entry.name.toLowerCase())) continue;
       if (entry.isDirectory()) {
         if (!IGNORED_SEARCH_DIRS.has(entry.name)) {
           await walk(join(absDir, entry.name), prefix ? `${prefix}/${entry.name}` : entry.name, depth + 1);
         }
         continue;
       }
+      if (!entry.isFile()) continue;
       const full = join(absDir, entry.name);
       try {
-        const info = await stat(full);
-        if (info.size > 200_000) continue;
+        const info = await lstat(full);
+        if (!info.isFile() || info.nlink > 1 || info.size > 200_000) continue;
         const text = await readFile(full, 'utf8');
         if (text.includes('\0')) continue;
         const lines = text.split(/\r?\n/);
@@ -227,16 +254,17 @@ async function searchWorkspace(cwd: string, query: string, relDir = ''): Promise
     }
   }
 
-  await walk(safe.abs, safe.rel, 0);
+  await walk(root, safe.rel, 0);
   return hits.length > 0 ? hits.join('\n') : `No matches for "${query}".`;
 }
 
 async function runWorkspaceShell(cwd: string, command: string, signal: AbortSignal): Promise<string> {
+  signal.throwIfAborted();
   const isWin = process.platform === 'win32';
   const child = spawn(
     isWin ? 'powershell.exe' : 'sh',
     isWin ? ['-NoProfile', '-Command', command] : ['-c', command],
-    { cwd, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
+    { cwd, detached: !isWin, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] },
   );
   let out = '';
   const append = (chunk: string) => {
@@ -275,6 +303,7 @@ async function executeTool(
   permissionMode: PermissionMode,
   signal: AbortSignal,
 ): Promise<{ output: string; kind: ActivityKind; title: string; filePath?: string; isError?: boolean }> {
+  signal.throwIfAborted();
   let args: Record<string, unknown> = {};
   try {
     args = rawArgs.trim() ? (JSON.parse(rawArgs) as Record<string, unknown>) : {};
@@ -284,14 +313,18 @@ async function executeTool(
 
   if (name === 'list_files') {
     const dir = typeof args.dir === 'string' ? args.dir : '';
-    const res = await listWorkspaceFiles(cwd, dir);
-    const lines = res.entries.map((e) => `${e.isDir ? '[dir]' : '[file]'} ${e.relPath}`);
+    const res = await listWorkspaceFiles(cwd, workspaceToolPath(cwd, dir).rel);
+    const lines = res.entries.filter((e) => !PROTECTED_DIRS.has(e.name.toLowerCase()))
+      .map((e) => `${e.isDir ? '[dir]' : '[file]'} ${e.relPath}`);
     return { output: lines.join('\n') || '(empty directory)', kind: 'search', title: `List: ${dir || '.'}` };
   }
 
   if (name === 'read_file') {
     const path = typeof args.path === 'string' ? args.path : '';
-    const res = await readWorkspaceFile(cwd, path);
+    const safe = workspaceToolPath(cwd, path);
+    const verified = await assertRealPathInside(cwd, safe.abs);
+    if ((await lstat(verified)).nlink > 1) throw new Error('Hard-linked files are unavailable to workspace tools.');
+    const res = await readWorkspaceFile(cwd, safe.rel);
     return {
       output: res.binary ? '(binary file)' : res.content,
       kind: 'read',
@@ -307,11 +340,11 @@ async function executeTool(
     return { output, kind: 'search', title: `Search: ${query.slice(0, 60)}` };
   }
 
-  if (permissionMode === 'plan') {
+  if (permissionMode === 'plan' || (name === 'run_command' && permissionMode !== 'full')) {
     return {
-      output: 'Denied: node is running in read-only Plan mode.',
+      output: permissionMode === 'plan' ? 'Denied: node is running in read-only Plan mode.' : 'Denied: shell commands require Full mode.',
       kind: 'tool',
-      title: `${name} (blocked in plan mode)`,
+      title: `${name} (blocked by permission mode)`,
       isError: true,
     };
   }
@@ -319,29 +352,21 @@ async function executeTool(
   if (name === 'write_file') {
     const path = typeof args.path === 'string' ? args.path : '';
     const content = typeof args.content === 'string' ? args.content : '';
-    const safe = resolveInside(cwd, path);
-    if (!safe || !safe.rel) {
-      return { output: 'Error: path escapes workspace.', kind: 'edit', title: `Write: ${path}`, isError: true };
-    }
-    await mkdir(dirname(safe.abs), { recursive: true });
-    await writeFile(safe.abs, content, 'utf8');
-    return { output: `Wrote ${content.length} chars to ${safe.rel}.`, kind: 'edit', title: `Write: ${safe.rel}`, filePath: safe.rel };
+    await writeFile(await workspaceWritePath(cwd, path, true), content, 'utf8');
+    return { output: `Wrote ${content.length} chars to ${path}.`, kind: 'edit', title: `Write: ${path}`, filePath: path };
   }
 
   if (name === 'edit_file') {
     const path = typeof args.path === 'string' ? args.path : '';
     const oldText = typeof args.old_text === 'string' ? args.old_text : '';
     const newText = typeof args.new_text === 'string' ? args.new_text : '';
-    const safe = resolveInside(cwd, path);
-    if (!safe || !safe.rel) {
-      return { output: 'Error: path escapes workspace.', kind: 'edit', title: `Edit: ${path}`, isError: true };
+    await workspaceWritePath(cwd, path, false);
+    const existing = await readWorkspaceFile(cwd, workspaceToolPath(cwd, path).rel);
+    if (existing.binary || existing.truncated || !oldText || !existing.content.includes(oldText)) {
+      return { output: 'Error: expected text not found in a supported text file.', kind: 'edit', title: `Edit: ${path}`, filePath: path, isError: true };
     }
-    const existing = await readFile(safe.abs, 'utf8');
-    if (!existing.includes(oldText)) {
-      return { output: 'Error: old_text not found in file.', kind: 'edit', title: `Edit: ${safe.rel}`, filePath: safe.rel, isError: true };
-    }
-    await writeFile(safe.abs, existing.replace(oldText, newText), 'utf8');
-    return { output: `Updated ${safe.rel}.`, kind: 'edit', title: `Edit: ${safe.rel}`, filePath: safe.rel };
+    await writeFile(await workspaceWritePath(cwd, path, false), existing.content.replace(oldText, () => newText), 'utf8');
+    return { output: `Updated ${path}.`, kind: 'edit', title: `Edit: ${path}`, filePath: path };
   }
 
   if (name === 'run_command') {
@@ -357,7 +382,7 @@ async function executeTool(
 /**
  * Native DeepSeek (OpenAI-compatible SSE) Agentic Runner:
  * - Streams `reasoning_content` (thinking) & `content` deltas in real time.
- * - Executes local workspace tools respecting NodeMesh's permissionMode (plan vs workspace/full).
+ * - Exposes reads in Plan, workspace writes in Workspace, and shell commands in Full.
  * - Maintains per-session conversation history for interactive follow-ups and council debates.
  */
 export async function runDeepSeekTurn(
@@ -372,9 +397,13 @@ export async function runDeepSeekTurn(
     throw new Error('DeepSeek API Key is not configured. Add it in Settings → Providers → DeepSeek.');
   }
 
-  const sessionId = member.sessionId || `ds-${randomUUID()}`;
-  const history: ChatMessage[] = sessions.get(sessionId)
-    ? [...sessions.get(sessionId)!]
+  const model = member.model || 'deepseek-reasoner';
+  const scope = JSON.stringify([resolve(cwd), normalizeApiBaseUrl(cfg.baseUrl, 'https://api.deepseek.com'), model, permissionMode]);
+  const previous = member.sessionId ? sessions.get(member.sessionId) : undefined;
+  const resumed = previous?.scope === scope ? previous : undefined;
+  const sessionId = (resumed && member.sessionId) || `ds-${randomUUID()}`;
+  const history: ChatMessage[] = resumed
+    ? [...resumed.messages]
     : [
         {
           role: 'system',
@@ -382,14 +411,15 @@ export async function runDeepSeekTurn(
             `You are DeepSeek running inside MutuCode on workspace: ${resolve(cwd)}.`,
             permissionMode === 'plan'
               ? 'You are in read-only Plan mode: use list_files, read_file, and search_files to inspect the codebase, then respond cleanly.'
-              : 'You can inspect, edit, and test files inside the workspace using your tools.',
+              : permissionMode === 'workspace'
+                ? 'You can read and edit workspace files. Shell commands are unavailable in Workspace mode.'
+                : 'You can read and edit workspace files and run local shell commands in Full mode.',
           ].join(' '),
         },
       ];
 
   history.push({ role: 'user', content: prompt });
 
-  const model = member.model || 'deepseek-reasoner';
   const rawEffort = (member.effort ?? '').trim().toLowerCase();
   const reasoningBody: Record<string, unknown> = {};
   if (rawEffort === 'none') {
@@ -404,7 +434,8 @@ export async function runDeepSeekTurn(
     reasoningBody.thinking = { type: 'enabled' };
     reasoningBody.reasoning_effort = mappedEffort;
   }
-  const tools = permissionMode === 'plan' ? READ_TOOLS : [...READ_TOOLS, ...WRITE_TOOLS];
+  const tools = [...READ_TOOLS, ...(permissionMode === 'plan' ? [] : WRITE_TOOLS),
+    ...(permissionMode === 'full' ? [SHELL_TOOL] : [])];
   const startedMs = Date.now();
   let fullOutput = '';
 
@@ -424,12 +455,13 @@ export async function runDeepSeekTurn(
         stream: true,
         ...reasoningBody,
       }),
+      redirect: 'error',
       signal,
     });
 
     if (!res.ok || !res.body) {
-      const errBody = await res.text().catch(() => '');
-      throw new Error(`DeepSeek API error (${res.status}): ${errBody.slice(0, 400) || res.statusText}`);
+      await res.body?.cancel();
+      throw new Error(`DeepSeek API returned HTTP ${res.status}.`);
     }
 
     const reader = res.body.getReader();
@@ -542,7 +574,7 @@ export async function runDeepSeekTurn(
     });
 
     if (orderedTools.length === 0) {
-      saveSession(sessionId, history);
+      saveSession(sessionId, scope, history);
       recordProviderDiagnostic({
         providerId: 'deepseek',
         protocol: 'api',
@@ -606,7 +638,7 @@ export async function runDeepSeekTurn(
     }
   }
 
-  saveSession(sessionId, history);
+  saveSession(sessionId, scope, history);
   recordProviderDiagnostic({
     providerId: 'deepseek',
     protocol: 'api',

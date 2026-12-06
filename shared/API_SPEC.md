@@ -3,6 +3,9 @@
 Server runs on `http://localhost:4174` (WebSocket at `ws://localhost:4174/ws`).
 Web dev server runs on `http://localhost:4173` and proxies `/api/*` and `/ws` to `http://localhost:4174`.
 
+Browser requests use the origin serving the UI. Trusted additional browser origins can be configured explicitly with `MUTUCODE_ALLOWED_ORIGINS` (comma-separated, subject to the cross-site request check).
+Set `Content-Type: application/json` on API POST requests, including endpoints with an empty body.
+
 All shared TypeScript types live in `shared/types.ts`.
 
 ## REST Endpoints
@@ -10,6 +13,10 @@ All shared TypeScript types live in `shared/types.ts`.
 ### Providers
 - `GET /api/providers` → `{ providers: DetectedProvider[] }`
   Auto-detects installed local CLIs (`claude`, `codex`, `opencode`, `cursor-agent`).
+
+### Preview
+- `POST /api/preview/probe` (body: `{ url: string }`) → `PreviewProbeResult`
+  Uses HEAD for a loopback URL. The browser handles preview navigation and redirects.
 
 ### Canvases
 - `GET /api/canvases` → `{ canvases: CanvasSummary[] }`

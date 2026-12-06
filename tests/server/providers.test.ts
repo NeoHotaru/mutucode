@@ -1,5 +1,5 @@
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { link, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
@@ -125,7 +125,8 @@ rl.on('line', async (line) => {
   }
   if (msg.method === 'session/set_mode') {
     setModeCalls.push(msg.params.modeId);
-    send({ id: msg.id, result: {} });
+    if (process.argv.includes('no-plan')) send({ id: msg.id, error: { code: -32601, message: 'Unsupported mode' } });
+    else send({ id: msg.id, result: {} });
     return;
   }
   if (msg.method === 'session/prompt') {
@@ -200,6 +201,17 @@ rl.on('line', async (line) => {
     expect(out2).toContain('perm=allow-1');
     expect(out2).toContain('models=claude-sonnet-4.5');
     expect(out2).toContain('loaded=acp-sess-1');
+
+    const prompts: string[] = [];
+    await expect(runAcpTurn(process.execPath, [fakeAcpScript, 'no-plan'], {
+      member: { id: 'm1', provider: 'devin', model: 'default', label: 'Devin' },
+      cwd: dir,
+      prompt: 'Plan only',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: (delta) => prompts.push(delta),
+    })).rejects.toThrow('did not enable Plan mode');
+    expect(prompts).toEqual([]);
   });
 
   it('executes DeepSeek native API driver with reasoning_effort, thinking toggle, SSE streaming, and tool loop', async () => {
@@ -258,6 +270,8 @@ rl.on('line', async (line) => {
       else process.env.NODEMESH_DATA_DIR = prevDataDir;
     });
     setProviderApiConfig('deepseek', { apiKey: 'sk-test-key', baseUrl });
+    expect(() => setProviderApiConfig('deepseek', { baseUrl: 'https://example.invalid' })).toThrow('Enter the API key');
+    expect(() => setProviderApiConfig('deepseek', { baseUrl: 'http://example.invalid' })).toThrow('require HTTPS');
 
     // 2. effort='max' sends thinking.enabled + reasoning_effort='max', runs read_file tool, echoes reasoning_content back
     let streamed = '';
@@ -295,6 +309,59 @@ rl.on('line', async (line) => {
     expect(fastOut).toBe('Fast non-thinking answer');
     expect(receivedBodies[2].thinking).toEqual({ type: 'disabled' });
     expect(receivedBodies[2].reasoning_effort).toBeUndefined();
+  });
+
+  it('limits DeepSeek Workspace to regular files inside the real workspace', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-workspace-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const cwd = join(dir, 'workspace');
+    const other = join(dir, 'other');
+    await mkdir(cwd);
+    await mkdir(other);
+    await writeFile(join(other, 'fixture.txt'), 'outside fixture');
+    await symlink(other, join(cwd, 'linked'), process.platform === 'win32' ? 'junction' : 'dir');
+    await link(join(other, 'fixture.txt'), join(cwd, 'alias.txt'));
+
+    const calls = [
+      ['write_file', { path: 'nested/new.txt', content: 'local fixture' }],
+      ['write_file', { path: 'linked/fixture.txt', content: 'replacement' }],
+      ['search_files', { dir: 'linked', query: 'fixture' }],
+      ['edit_file', { path: 'alias.txt', old_text: 'outside', new_text: 'changed' }],
+      ['run_command', { command: 'echo fixture' }],
+    ] as const;
+    const payloads: Array<{ tools: Array<{ function: { name: string } }>; messages: Array<{ role: string; content: string }> }> = [];
+    const server = createServer(async (req, res) => {
+      let body = '';
+      for await (const chunk of req) body += chunk;
+      payloads.push(JSON.parse(body));
+      const delta = payloads.length === 1 ? {
+        tool_calls: calls.map(([name, args], index) => ({
+          index, id: `tool-${index}`, function: { name, arguments: JSON.stringify(args) },
+        })),
+      } : { content: 'Done.' };
+      res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+      res.end(`data: ${JSON.stringify({ choices: [{ delta }] })}\n\ndata: [DONE]\n\n`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    await runDeepSeekTurn({
+      member: { id: 'ds-workspace', provider: 'deepseek', model: 'deepseek-chat', label: 'DeepSeek' },
+      cwd, prompt: 'Check the workspace methods', permissionMode: 'workspace',
+      signal: new AbortController().signal, onDelta: () => {},
+    }, { apiKey: 'test-fixture', baseUrl });
+
+    expect(payloads[0].tools.map((tool) => tool.function.name)).not.toContain('run_command');
+    const results = payloads[1].messages.filter(({ role }) => role === 'tool').map(({ content }) => content);
+    expect(results).toEqual([
+      expect.stringContaining('Wrote'),
+      expect.stringContaining('Symbolic links and junctions'),
+      expect.stringContaining('Symbolic links and junctions'),
+      expect.stringContaining('without hard links'),
+      expect.stringContaining('require Full mode'),
+    ]);
+    expect(await readFile(join(other, 'fixture.txt'), 'utf8')).toBe('outside fixture');
+    expect(await readFile(join(cwd, 'nested/new.txt'), 'utf8')).toBe('local fixture');
   });
 
   it('parses stream-json & jsonl output streams across claude, codex, gemini/qwen, amp, droid, and opencode', () => {
@@ -365,6 +432,7 @@ rl.on('line', async (line) => {
     const raw = 'Authorization: Bearer secret_token_123456789 key=sk-live9876543210abc ghp_abcdefghij123456';
     const clean = scrubSecrets(raw);
     expect(clean).not.toContain('secret_token_123456789');
+    expect(scrubSecrets('{"access_token":"opaque fixture","apiKey":"sample"}')).not.toMatch(/opaque fixture|sample/);
     expect(clean).not.toContain('sk-live9876543210abc');
     expect(clean).not.toContain('ghp_abcdefghij123456');
     expect(clean).toContain('***REDACTED***');

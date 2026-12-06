@@ -131,10 +131,11 @@ mutucode/
 
 ## Security & Local-First Design
 
-- **Loopback-only binding (`127.0.0.1`)** with strict `Origin` and `Sec-Fetch-Site` enforcement to block cross-site requests.
-- **No telemetry, no cloud sync**: all canvases, settings, and provider configs stay locally in `~/.nodemesh/` (kept for seamless data compatibility).
-- **Safe default permissions**: nodes default to workspace-scoped execution (`workspace`), never bypassing permission checks silently.
-- **Secret scrubbing**: diagnostic logs automatically mask API keys and bearer tokens before display or clipboard export.
+- **Loopback-only binding (`127.0.0.1`).** The browser uses the UI's own origin for REST and WebSockets. Embedded previews run with an opaque origin. Remote images in model output open on click.
+- **Local storage.** MutuCode saves canvases, settings, and provider configuration in `~/.nodemesh/`. Prompts and tool results go to the selected provider when a node runs.
+- **Execution permissions.** DeepSeek Workspace mode has file tools. Shell commands require Full mode. Installed CLIs enforce their own sandbox and permission settings. Use trusted workspaces and check the selected CLI's permissions before running a node. Git worktrees separate working copies.
+- **API credentials.** Remote DeepSeek-compatible endpoints require HTTPS. Enter a key for a new endpoint. `DEEPSEEK_API_KEY` is used with the official DeepSeek endpoint when a stored key is absent.
+- **Diagnostics.** Automatic redaction covers common token formats and credential fields. Review diagnostic output before sharing it.
 
 ---
 

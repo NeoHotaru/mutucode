@@ -79,21 +79,16 @@ function pickPermissionOptionId(
   const shouldAllow = permissionMode !== 'plan' || isReadOnlyTool;
 
   if (shouldAllow) {
-    const prefer = permissionMode === 'full' ? ['allow_always', 'allow_once'] : ['allow_once', 'allow_always'];
-    for (const k of prefer) {
-      const hit = items.find((i) => i.kind === k);
-      if (hit) return hit.optionId;
-    }
-    const anyAllow = items.find((i) => i.kind.includes('allow'));
-    return anyAllow?.optionId ?? items[0].optionId;
+    const allow = (permissionMode === 'full' && items.find((i) => i.kind === 'allow_always'))
+      || items.find((i) => i.kind === 'allow_once');
+    if (allow) return allow.optionId;
   }
 
   for (const k of ['reject_once', 'reject_always']) {
     const hit = items.find((i) => i.kind === k);
     if (hit) return hit.optionId;
   }
-  const anyReject = items.find((i) => i.kind.includes('reject') || i.kind.includes('deny'));
-  return anyReject?.optionId;
+  return undefined;
 }
 
 /**
@@ -358,7 +353,11 @@ export async function runAcpTurn(
       await rpc('session/set_model', { sessionId, modelId: member.model }, 10_000).catch(() => {});
     }
     if (permissionMode === 'plan') {
-      await rpc('session/set_mode', { sessionId, modeId: 'plan' }, 10_000).catch(() => {});
+      try {
+        await rpc('session/set_mode', { sessionId, modeId: 'plan' }, 10_000);
+      } catch (error) {
+        throw new Error('This ACP provider did not enable Plan mode. The prompt was withheld.', { cause: error });
+      }
     }
 
     // Prompt turns can take many minutes; timeout is enforced by DagEngine's nodeTimeoutMinutes & AbortSignal.

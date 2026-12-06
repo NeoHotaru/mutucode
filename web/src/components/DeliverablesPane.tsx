@@ -18,7 +18,7 @@ import type { CanvasDocument, CanvasNodeData } from '../../../shared/types';
 import { api } from '../api';
 import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
-import { renderMarkdown } from '../markdown';
+import { renderMarkdown, resolveImageSrc } from '../markdown';
 import { useToast } from './Toast';
 
 interface Props {
@@ -86,18 +86,8 @@ function extractImages(text: string, cwd?: string): Array<{ src: string; alt: st
   let m: RegExpExecArray | null;
   while ((m = re.exec(text)) !== null) {
     const alt = m[1] || 'Generated image';
-    const raw = m[2].trim();
-    let src = raw;
-    if (!/^(\/api\/media\?|https?:\/\/|data:image\/)/i.test(raw)) {
-      if (/\.(png|jpe?g|webp|gif|avif|bmp)$/i.test(raw)) {
-        const cwdParam = cwd ? `&cwd=${encodeURIComponent(cwd)}` : '';
-        src = `/api/media?path=${encodeURIComponent(raw)}${cwdParam}`;
-      } else {
-        continue;
-      }
-    }
-    if (/\.svg(?:[?#&].*)?$/i.test(raw) || /^data:image\/svg/i.test(raw)) continue;
-    if (seen.has(src)) continue;
+    const src = resolveImageSrc(m[2], cwd);
+    if (!src || seen.has(src)) continue;
     seen.add(src);
     found.push({ src, alt });
   }

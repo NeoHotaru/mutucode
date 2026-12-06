@@ -1,4 +1,5 @@
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { ProviderId } from '../../../shared/types';
@@ -33,8 +34,14 @@ function readAllSecrets(): Record<string, StoredProviderSecret> {
 
 function writeAllSecrets(data: Record<string, StoredProviderSecret>): void {
   const path = secretsPath();
-  mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600 });
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  const temporary = `${path}.${randomUUID()}.tmp`;
+  try {
+    writeFileSync(temporary, JSON.stringify(data, null, 2), { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+    renameSync(temporary, path);
+  } finally {
+    rmSync(temporary, { force: true });
+  }
 }
 
 export function maskSecretKey(raw: string | undefined): string | undefined {
@@ -57,7 +64,13 @@ export function normalizeApiBaseUrl(raw: string | undefined, fallback: string): 
   if (!['http:', 'https:'].includes(parsed.protocol)) {
     throw new Error('Base URL must start with http:// or https://.');
   }
-  return candidate;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) {
+    throw new Error('Base URL cannot contain credentials, a query, or a fragment.');
+  }
+  if (parsed.protocol === 'http:' && !['localhost', '127.0.0.1', '[::1]'].includes(parsed.hostname)) {
+    throw new Error('Remote API endpoints require HTTPS.');
+  }
+  return parsed.href.replace(/\/+$/, '');
 }
 
 /** Server-internal lookup (returns raw API key from file or env; NEVER serialize to clients). */
@@ -71,7 +84,7 @@ export function getProviderApiConfig(id: ProviderId): { apiKey?: string; baseUrl
   }
   for (const envName of ENV_API_KEYS[id] ?? []) {
     const val = process.env[envName]?.trim();
-    if (val) return { apiKey: val, baseUrl, source: 'env' };
+    if (val) return { apiKey: val, baseUrl: defaultUrl, source: 'env' };
   }
   return { baseUrl, source: 'none' };
 }
@@ -84,9 +97,17 @@ export function getProviderPublicApiInfo(id: ProviderId): {
   apiKeySource: 'file' | 'env' | 'none';
 } {
   const cfg = getProviderApiConfig(id);
+  let publicBaseUrl: string;
+  try {
+    const url = new URL(cfg.baseUrl);
+    url.username = url.password = url.search = url.hash = '';
+    publicBaseUrl = url.href.replace(/\/+$/, '');
+  } catch {
+    publicBaseUrl = DEFAULT_BASE_URLS[id] ?? 'https://api.deepseek.com';
+  }
   return {
     configured: Boolean(cfg.apiKey),
-    apiBaseUrl: cfg.baseUrl,
+    apiBaseUrl: publicBaseUrl,
     apiKeySource: cfg.source,
     ...(cfg.apiKey ? { apiKeyMasked: maskSecretKey(cfg.apiKey) } : {}),
   };
@@ -109,7 +130,12 @@ export function setProviderApiConfig(
   }
 
   if (update.baseUrl !== undefined) {
-    next.baseUrl = normalizeApiBaseUrl(update.baseUrl, defaultUrl);
+    const baseUrl = normalizeApiBaseUrl(update.baseUrl, defaultUrl);
+    if (baseUrl !== (prev.baseUrl || defaultUrl) && !update.clearKey && !update.apiKey?.trim()
+      && (prev.apiKey || (baseUrl !== defaultUrl && getProviderApiConfig(id).source === 'env'))) {
+      throw new Error('Enter the API key for the new endpoint before changing the Base URL.');
+    }
+    next.baseUrl = baseUrl;
   }
 
   all[id] = next;

@@ -4,12 +4,13 @@ const escapeHtml = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 
 let currentRenderCwd: string | undefined;
+let currentCards: { prefix: string; html: string[] } | undefined;
 
-function resolveImageSrc(rawHref: string): string | null {
+export function resolveImageSrc(rawHref: string, cwd?: string): string | null {
   const href = rawHref.trim();
   if (!href) return null;
-  if (/^\/api\/media\?/i.test(href)) return href;
-  if (/^https?:\/\//i.test(href)) return href;
+  if (href.startsWith('/api/media?')) return href;
+  if (/^https?:/i.test(href)) return null;
   if (/^data:image\/(?:png|jpeg|jpg|webp|gif|avif);base64,/i.test(href)) return href;
 
   // Local absolute paths (Windows C:\..., POSIX /...) or file:/// or workspace-relative raster image paths
@@ -18,7 +19,7 @@ function resolveImageSrc(rawHref: string): string | null {
     /^(?:file:\/\/\/|[a-zA-Z]:[\\/]|\/|\.\.?[\\/])/.test(href) ||
     /\.(?:png|jpe?g|webp|gif|avif|bmp)$/i.test(href);
   if (isLocalImage) {
-    const cwdParam = currentRenderCwd ? `&cwd=${encodeURIComponent(currentRenderCwd)}` : '';
+    const cwdParam = cwd ? `&cwd=${encodeURIComponent(cwd)}` : '';
     return `/api/media?path=${encodeURIComponent(href)}${cwdParam}`;
   }
   return null;
@@ -32,6 +33,14 @@ const md = new Marked({
     html(token) {
       return escapeHtml(token.text);
     },
+    paragraph({ text }) {
+      if (currentCards && text.startsWith(currentCards.prefix)) {
+        const suffix = /^(\d+)@@$/.exec(text.slice(currentCards.prefix.length));
+        const card = suffix && currentCards.html[Number(suffix[1])];
+        if (card) return card;
+      }
+      return false;
+    },
     link({ href, title, tokens }) {
       const text = this.parser.parseInline(tokens);
       // Never allow untrusted model markdown to craft clickable same-origin /api/* links
@@ -40,8 +49,13 @@ const md = new Marked({
       return `<a href="${escapeHtml(safe)}"${t} target="_blank" rel="noreferrer noopener">${text}</a>`;
     },
     image({ href, title, text }) {
-      const src = resolveImageSrc(href ?? '');
-      if (!src) return escapeHtml(text || href || '');
+      const src = resolveImageSrc(href, currentRenderCwd);
+      if (!src) {
+        const label = escapeHtml(text || href);
+        return /^https?:\/\//i.test(href)
+          ? `<a href="${escapeHtml(href)}" target="_blank" rel="noreferrer noopener">${label}</a>`
+          : label;
+      }
       const alt = escapeHtml(text || title || 'Image');
       const titleAttr = title ? ` title="${escapeHtml(title)}"` : '';
       const safeSrc = escapeHtml(src);
@@ -68,13 +82,15 @@ export function renderMarkdown(src: string, cwd?: string): string {
     currentRenderCwd = cwd;
     // Extract <delegate> and <rework> protocol blocks into structured cards
     const cards: string[] = [];
+    let prefix = '@@NM_CARD_';
+    while (src.includes(prefix)) prefix = prefix.replace('_', '__');
     let preprocessed = src.replace(DELEGATE_RE, (_full, target: string, body: string) => {
       const idx = cards.length;
       const bodyHtml = md.parse(body.trim(), { async: false }) as string;
       cards.push(
         `<div class="md-delegate"><div class="md-delegate-head">↳ ${escapeHtml(target.trim())}</div><div class="md-delegate-body">${bodyHtml}</div></div>`,
       );
-      return `\n\n@@NM_CARD_${idx}@@\n\n`;
+      return `\n\n${prefix}${idx}@@\n\n`;
     });
     preprocessed = preprocessed.replace(REWORK_RE, (_full, target: string | undefined, body: string) => {
       const idx = cards.length;
@@ -83,16 +99,15 @@ export function renderMarkdown(src: string, cwd?: string): string {
       cards.push(
         `<div class="md-rework"><div class="md-rework-head">${label}</div><div class="md-rework-body">${bodyHtml}</div></div>`,
       );
-      return `\n\n@@NM_CARD_${idx}@@\n\n`;
+      return `\n\n${prefix}${idx}@@\n\n`;
     });
+    currentCards = { prefix, html: cards };
     html = md.parse(preprocessed, { async: false }) as string;
-    for (let i = 0; i < cards.length; i += 1) {
-      html = html.replace(new RegExp(`<p>@@NM_CARD_${i}@@</p>|@@NM_CARD_${i}@@`, 'g'), cards[i]);
-    }
   } catch {
     html = `<p>${escapeHtml(src)}</p>`;
   } finally {
     currentRenderCwd = undefined;
+    currentCards = undefined;
   }
   if (cache.size > 400) cache.clear();
   cache.set(key, html);

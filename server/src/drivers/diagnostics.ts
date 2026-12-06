@@ -10,10 +10,11 @@ export function scrubSecrets(raw: string): string {
   return raw
     .replace(/\b(sk-[A-Za-z0-9_-]{8,})\b/g, 'sk-***REDACTED***')
     .replace(/\b(gh[pousr]_[A-Za-z0-9_]{10,})\b/g, (m) => `${m.slice(0, 4)}***REDACTED***`)
+    .replace(/\bgithub_pat_[A-Za-z0-9_]{10,}\b/g, 'github_pat_***REDACTED***')
     .replace(/\b(AIza[0-9A-Za-z_-]{16,})\b/g, 'AIza***REDACTED***')
     .replace(/\b(xox[baprs]-[0-9A-Za-z-]{10,})\b/g, 'xox***REDACTED***')
     .replace(/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, '$1***REDACTED***')
-    .replace(/((?:api[_-]?key|token|secret|password|authorization|code)\s*[=:]\s*["']?)[^\s"'&,;}{]{6,}/gi, '$1***REDACTED***');
+    .replace(/((?:\b[\w-]*(?:api[_-]?key|token|secret|password|authorization)|\bcode)["']?\s*[=:]\s*)("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[^\s"'&,;}{]+)/gi, '$1***REDACTED***');
 }
 
 function clipLines(lines: string[]): string[] {

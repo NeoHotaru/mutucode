@@ -129,14 +129,14 @@ export function PreviewPane({ canvas, node, expanded, onToggleExpand }: Props) {
     [histIdx, history],
   );
 
-  // Probe URL embeddability whenever currentUrl changes
+  // Probe local development servers; the browser loads external pages directly.
   useEffect(() => {
-    if (!currentUrl) {
-      setProbe(null);
-      return;
-    }
-    let cancelled = false;
     setProbe(null);
+    if (!currentUrl) return;
+    try {
+      if (!['localhost', '127.0.0.1', '[::1]'].includes(new URL(currentUrl).hostname)) return;
+    } catch { return; }
+    let cancelled = false;
     void api
       .previewProbe(currentUrl)
       .then((res) => {
@@ -408,7 +408,8 @@ export function PreviewPane({ canvas, node, expanded, onToggleExpand }: Props) {
                 ? 'rounded-xl border border-[var(--border-strong)] shadow-xl'
                 : 'w-full',
             )}
-            sandbox="allow-same-origin allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+            sandbox="allow-scripts allow-forms allow-popups allow-modals allow-downloads"
+            referrerPolicy="no-referrer"
           />
         </div>
       )}

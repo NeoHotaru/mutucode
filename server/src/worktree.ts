@@ -1,6 +1,7 @@
 import { mkdir } from 'node:fs/promises';
 import { basename, dirname, join, relative, resolve } from 'node:path';
-import { execFileAsync } from './drivers/process';
+import { execGit } from './drivers/process';
+import { assertRealPathInside } from './workspace';
 
 interface Worktree {
   path: string;
@@ -10,18 +11,9 @@ interface Worktree {
 const directoryName = '.nodemesh-worktrees';
 const branchFor = (nodeId: string, prefix = 'nodemesh/') => `${prefix.endsWith('/') ? prefix : `${prefix}/`}${nodeId}`;
 
-async function git(cwd: string, ...args: string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', ['-C', cwd, ...args], {
-    windowsHide: true,
-    encoding: 'utf8',
-    timeout: 30_000,
-  });
-  return stdout;
-}
-
 async function repoRoot(cwd: string): Promise<string | undefined> {
   try {
-    return resolve((await git(cwd, 'rev-parse', '--show-toplevel')).trimEnd());
+    return resolve((await execGit(cwd, ['rev-parse', '--show-toplevel'])).trimEnd());
   } catch (error) {
     const { code, stderr } = error as { code?: string | number; stderr?: string };
     if (code === 'ENOENT' || stderr?.includes('not a git repository')) return undefined;
@@ -36,7 +28,7 @@ function samePath(left: string, right: string): boolean {
 }
 
 async function registeredWorktree(root: string, path: string): Promise<Worktree | undefined> {
-  const listing = await git(root, 'worktree', 'list', '--porcelain', '-z');
+  const listing = await execGit(root, ['worktree', 'list', '--porcelain', '-z']);
   for (const paragraph of listing.split('\0\0')) {
     const [header, ...fields] = paragraph.split('\0');
     if (!header.startsWith('worktree ') || !samePath(path, header.slice('worktree '.length))) continue;
@@ -55,15 +47,16 @@ export async function ensureWorktree(
   if (!root) return undefined;
   const path = join(root, directoryName, nodeId);
   const branch = branchFor(nodeId, branchPrefix);
+  await assertRealPathInside(root, path, 'parents');
   if (previous && !samePath(previous.path, path)) await removeWorktree(nodeId, previous, false);
 
   const existing = await registeredWorktree(root, path);
   if (existing && existing.branch !== branch) throw new Error(`A different Git worktree is registered at ${path}.`);
   if (!existing) {
     await mkdir(dirname(path), { recursive: true });
-    const refs = await git(root, 'for-each-ref', '--format=%(refname)', `refs/heads/${branch}`);
+    const refs = await execGit(root, ['for-each-ref', '--format=%(refname)', `refs/heads/${branch}`]);
     const branchExists = refs.split(/\r?\n/).includes(`refs/heads/${branch}`);
-    await git(root, 'worktree', 'add', ...(branchExists ? [path, branch] : ['-b', branch, path]));
+    await execGit(root, ['worktree', 'add', ...(branchExists ? [path, branch] : ['-b', branch, path])]);
   }
   return { path, branch, cwd: join(path, relative(root, cwd)) };
 }
@@ -81,15 +74,16 @@ export async function removeWorktree(nodeId: string, worktree: Worktree, force =
     throw new Error(`Refusing to remove an unrecognized NodeMesh worktree at ${path}.`);
   }
   const root = dirname(dirname(path));
+  await assertRealPathInside(root, path, 'parents');
   const existing = await registeredWorktree(root, path);
   if (!existing) return;
   if (existing.branch !== worktree.branch) throw new Error(`The Git branch changed at ${path}.`);
-  await git(root, 'worktree', 'remove', ...(force ? ['--force'] : []), path);
+  await execGit(root, ['worktree', 'remove', ...(force ? ['--force'] : []), path]);
 }
 
 export async function gitStatus(cwd: string, hasManagedWorktree: boolean): Promise<string | undefined> {
   try {
-    const output = (await git(cwd, 'status', '--short')).trimEnd();
+    const output = (await execGit(cwd, ['status', '--short'])).trimEnd();
     if (!hasManagedWorktree) return output || '(clean)';
     const worktreeOutput = output.split(/\r?\n/).filter((line) => line.trim() !== `?? ${directoryName}/`).join('\n');
     return worktreeOutput || '(clean)';
