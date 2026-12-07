@@ -1,7 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ChevronDown,
   ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
+  Folder,
   FolderOpen,
   Layers,
   Pencil,
@@ -20,6 +23,86 @@ import { ProviderIcon } from './ProviderIcon';
 import { IconButton } from './ui/button';
 import { Kbd } from './ui/kbd';
 
+const COLLAPSED_DIRS_KEY = 'mutucode.sidebar.collapsedDirs';
+
+function normalizeWorkspaceKey(dir: string): string {
+  const trimmed = (dir || '').trim().replace(/[\\/]+$/, '');
+  if (!trimmed) return '__unknown__';
+  const unified = trimmed.replace(/\\/g, '/');
+  // Case-insensitive grouping for Windows drive paths (e.g. D:\App and d:/app/)
+  return /^[a-zA-Z]:/.test(unified) ? unified.toLowerCase() : unified;
+}
+
+function splitPathParts(dir: string): string[] {
+  return (dir || '').trim().replace(/[\\/]+$/, '').split(/[\\/]/).filter(Boolean);
+}
+
+interface WorkspaceGroup {
+  key: string;
+  workspaceDir: string;
+  label: string;
+  canvases: CanvasSummary[];
+  latestUpdatedAt: string;
+  runningCount: number;
+}
+
+function buildWorkspaceGroups(summaries: CanvasSummary[]): WorkspaceGroup[] {
+  const byKey = new Map<string, WorkspaceGroup>();
+  for (const s of summaries) {
+    const key = normalizeWorkspaceKey(s.workspaceDir);
+    const existing = byKey.get(key);
+    if (existing) {
+      existing.canvases.push(s);
+      if ((s.updatedAt || '') > existing.latestUpdatedAt) {
+        existing.latestUpdatedAt = s.updatedAt || '';
+        existing.workspaceDir = s.workspaceDir;
+      }
+      existing.runningCount += s.runningCount;
+    } else {
+      const parts = splitPathParts(s.workspaceDir);
+      byKey.set(key, {
+        key,
+        workspaceDir: s.workspaceDir,
+        label: parts.at(-1) || s.workspaceDir || 'Workspace',
+        canvases: [s],
+        latestUpdatedAt: s.updatedAt || '',
+        runningCount: s.runningCount,
+      });
+    }
+  }
+
+  const groups = [...byKey.values()];
+  // Disambiguate duplicate folder basenames (e.g. "work/app" vs "personal/app")
+  const nameCounts = new Map<string, number>();
+  for (const g of groups) {
+    const low = g.label.toLowerCase();
+    nameCounts.set(low, (nameCounts.get(low) ?? 0) + 1);
+  }
+  for (const g of groups) {
+    if ((nameCounts.get(g.label.toLowerCase()) ?? 0) > 1) {
+      const parts = splitPathParts(g.workspaceDir);
+      if (parts.length >= 2) {
+        g.label = `${parts[parts.length - 2]}/${parts[parts.length - 1]}`;
+      }
+    }
+    g.canvases.sort((a, b) => (b.updatedAt || '').localeCompare(a.updatedAt || ''));
+  }
+
+  groups.sort((a, b) => b.latestUpdatedAt.localeCompare(a.latestUpdatedAt));
+  return groups;
+}
+
+function readCollapsedDirs(): Set<string> {
+  try {
+    const raw = localStorage.getItem(COLLAPSED_DIRS_KEY);
+    if (!raw) return new Set();
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? new Set(arr.filter((x): x is string => typeof x === 'string')) : new Set();
+  } catch {
+    return new Set();
+  }
+}
+
 interface Props {
   summaries: CanvasSummary[];
   activeCanvasId: string | null;
@@ -28,6 +111,7 @@ interface Props {
   onSelectCanvas: (id: string) => void;
   onSelectNode: (nodeId: string) => void;
   onCreateCanvas: () => void;
+  onCreateCanvasInDir: (workspaceDir: string) => void;
   onCreateNode: () => void;
   onDeleteCanvas: (id: string) => void;
   onRenameCanvas: (id: string, name: string) => void;
@@ -271,7 +355,51 @@ export function Sidebar(props: Props) {
   const { t } = useI18n();
   const [editingCanvasId, setEditingCanvasId] = useState<string | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ canvasId: string; x: number; y: number } | null>(null);
+  const [collapsedDirs, setCollapsedDirs] = useState<Set<string>>(() => readCollapsedDirs());
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const groups = useMemo(() => buildWorkspaceGroups(summaries), [summaries]);
+
+  // Persist collapsed folder state
+  useEffect(() => {
+    try {
+      localStorage.setItem(COLLAPSED_DIRS_KEY, JSON.stringify([...collapsedDirs]));
+    } catch {
+      /* ignore */
+    }
+  }, [collapsedDirs]);
+
+  // Auto-expand the folder containing the active canvas whenever activeCanvasId changes
+  useEffect(() => {
+    if (!activeCanvasId) return;
+    const activeSummary = summaries.find((s) => s.id === activeCanvasId);
+    if (!activeSummary) return;
+    const key = normalizeWorkspaceKey(activeSummary.workspaceDir);
+    setCollapsedDirs((prev) => {
+      if (!prev.has(key)) return prev;
+      const next = new Set(prev);
+      next.delete(key);
+      return next;
+    });
+  }, [activeCanvasId, summaries]);
+
+  const toggleGroup = (key: string) => {
+    setCollapsedDirs((prev) => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const allCollapsed = groups.length > 0 && groups.every((g) => collapsedDirs.has(g.key));
+  const toggleAllGroups = () => {
+    if (allCollapsed) {
+      setCollapsedDirs(new Set());
+    } else {
+      setCollapsedDirs(new Set(groups.map((g) => g.key)));
+    }
+  };
 
   useEffect(() => {
     if (!ctxMenu) return;
@@ -313,32 +441,102 @@ export function Sidebar(props: Props) {
         </IconButton>
       </div>
 
-      {/* Tree Navigation: Canvases -> Nested Node Threads */}
+      {/* Tree Navigation: Workspace Folders -> Canvases -> Nested Node Threads */}
       <div className="flex min-h-0 flex-1 flex-col px-2 py-2.5">
         <div className="mb-1.5 flex items-center justify-between px-2 text-[11px] font-medium text-[var(--muted-foreground)]/80">
           <span>{t('canvases')}</span>
+          {groups.length > 1 && (
+            <button
+              type="button"
+              onClick={toggleAllGroups}
+              title={allCollapsed ? t('expandAllFolders') : t('collapseAllFolders')}
+              className="grid h-5 w-5 place-items-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--foreground)]/[0.06] hover:text-[var(--foreground)]"
+            >
+              {allCollapsed ? <ChevronsUpDown size={12} /> : <ChevronsDownUp size={12} />}
+            </button>
+          )}
         </div>
 
-        <div className="min-h-0 flex-1 overflow-y-auto">
-          {summaries.map((s) => {
-            const isActive = s.id === activeCanvasId;
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto">
+          {groups.map((group) => {
+            const collapsed = collapsedDirs.has(group.key);
+            const hasActive = group.canvases.some((s) => s.id === activeCanvasId);
+            const liveRunning = group.canvases.reduce((acc, s) => {
+              if (s.id === activeCanvasId && activeCanvas) {
+                return acc + activeCanvas.nodes.filter((n) => n.status === 'running').length;
+              }
+              return acc + s.runningCount;
+            }, 0);
             return (
-              <CanvasTreeSection
-                key={s.id}
-                s={s}
-                active={isActive}
-                focusedNodeId={focusedNodeId}
-                liveCanvas={isActive ? activeCanvas : null}
-                editing={editingCanvasId === s.id}
-                onStartEdit={() => setEditingCanvasId(s.id)}
-                onEndEdit={() => setEditingCanvasId((cur) => (cur === s.id ? null : cur))}
-                onContextMenu={(e) => openCanvasMenu(s.id, e)}
-                onSelectCanvas={() => props.onSelectCanvas(s.id)}
-                onSelectNode={props.onSelectNode}
-                onCreateNode={props.onCreateNode}
-                onDelete={() => props.onDeleteCanvas(s.id)}
-                onRename={(name) => props.onRenameCanvas(s.id, name)}
-              />
+              <div key={group.key}>
+                <div
+                  onClick={() => toggleGroup(group.key)}
+                  title={group.workspaceDir}
+                  className={cn(
+                    'group flex h-7 cursor-pointer items-center gap-1 rounded-md px-1.5 text-[11.5px] font-medium transition-colors',
+                    hasActive
+                      ? 'text-[var(--foreground)] hover:bg-[var(--foreground)]/[0.05]'
+                      : 'text-[var(--muted-foreground)] hover:bg-[var(--foreground)]/[0.045] hover:text-[var(--foreground)]',
+                  )}
+                >
+                  <span className="grid h-4 w-4 shrink-0 place-items-center text-[var(--muted-foreground)]">
+                    {collapsed ? <ChevronRight size={11} /> : <ChevronDown size={11} />}
+                  </span>
+                  {collapsed ? (
+                    <Folder size={12.5} className="shrink-0 text-[var(--muted-foreground)]" />
+                  ) : (
+                    <FolderOpen size={12.5} className="shrink-0 text-[var(--muted-foreground)]" />
+                  )}
+                  <span className="min-w-0 flex-1 truncate pl-0.5">{group.label}</span>
+
+                  {collapsed && liveRunning > 0 && (
+                    <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--success)] animate-pulse" />
+                  )}
+
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--muted-foreground)]/70 group-hover:hidden">
+                    {group.canvases.length}
+                  </span>
+
+                  <button
+                    type="button"
+                    title={t('newCanvasInFolder', { dir: group.label })}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (collapsed) toggleGroup(group.key);
+                      props.onCreateCanvasInDir(group.workspaceDir);
+                    }}
+                    className="hidden h-5 w-5 shrink-0 place-items-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--background)] hover:text-[var(--foreground)] group-hover:grid"
+                  >
+                    <Plus size={12} />
+                  </button>
+                </div>
+
+                {!collapsed && (
+                  <div className="mt-0.5 ml-2.5 border-l border-[var(--border)]/70 pl-1.5">
+                    {group.canvases.map((s) => {
+                      const isActive = s.id === activeCanvasId;
+                      return (
+                        <CanvasTreeSection
+                          key={s.id}
+                          s={s}
+                          active={isActive}
+                          focusedNodeId={focusedNodeId}
+                          liveCanvas={isActive ? activeCanvas : null}
+                          editing={editingCanvasId === s.id}
+                          onStartEdit={() => setEditingCanvasId(s.id)}
+                          onEndEdit={() => setEditingCanvasId((cur) => (cur === s.id ? null : cur))}
+                          onContextMenu={(e) => openCanvasMenu(s.id, e)}
+                          onSelectCanvas={() => props.onSelectCanvas(s.id)}
+                          onSelectNode={props.onSelectNode}
+                          onCreateNode={props.onCreateNode}
+                          onDelete={() => props.onDeleteCanvas(s.id)}
+                          onRename={(name) => props.onRenameCanvas(s.id, name)}
+                        />
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
             );
           })}
         </div>

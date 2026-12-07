@@ -417,27 +417,57 @@ export async function runAcpTurn(
     );
 
     const rawUsage = asRecord(promptRes.usage);
-    const inTok = typeof rawUsage?.inputTokens === 'number'
-      ? rawUsage.inputTokens
-      : typeof rawUsage?.input_tokens === 'number'
-      ? rawUsage.input_tokens
-      : undefined;
-    const outTok = typeof rawUsage?.outputTokens === 'number'
-      ? rawUsage.outputTokens
-      : typeof rawUsage?.output_tokens === 'number'
-      ? rawUsage.output_tokens
-      : undefined;
-    const cachedTok = typeof rawUsage?.cachedInputTokens === 'number'
-      ? rawUsage.cachedInputTokens
-      : typeof rawUsage?.cached_input_tokens === 'number'
-      ? rawUsage.cached_input_tokens
-      : undefined;
+    const numField = (rec: Record<string, unknown> | undefined, ...keys: string[]): number | undefined => {
+      if (!rec) return undefined;
+      for (const k of keys) {
+        const v = rec[k];
+        if (typeof v === 'number' && Number.isFinite(v)) return v;
+      }
+      return undefined;
+    };
+    const rawIn = numField(rawUsage, 'inputTokens', 'input_tokens');
+    const rawOut = numField(rawUsage, 'outputTokens', 'output_tokens');
+    const rawThought = numField(rawUsage, 'thoughtTokens', 'thought_tokens') ?? 0;
+    const rawTotal = numField(rawUsage, 'totalTokens', 'total_tokens');
+    const cachedRead = numField(
+      rawUsage,
+      'cachedReadTokens',
+      'cached_read_tokens',
+      'cacheReadTokens',
+      'cache_read_tokens',
+      'cachedInputTokens',
+      'cached_input_tokens',
+    );
+    const cachedWrite = numField(
+      rawUsage,
+      'cachedWriteTokens',
+      'cached_write_tokens',
+      'cacheWriteTokens',
+      'cache_write_tokens',
+    ) ?? 0;
+    const hasSplitCacheKey =
+      numField(rawUsage, 'cachedReadTokens', 'cached_read_tokens', 'cacheReadTokens', 'cache_read_tokens') !== undefined;
+
+    let totalInput = rawIn ?? 0;
+    if (cachedRead !== undefined && cachedRead > 0) {
+      if (rawTotal !== undefined && rawIn !== undefined && rawOut !== undefined) {
+        const sumExclusive = rawIn + cachedRead + cachedWrite + rawOut + rawThought;
+        const sumInclusive = rawIn + rawOut + rawThought;
+        if (Math.abs(sumExclusive - rawTotal) <= Math.abs(sumInclusive - rawTotal)) {
+          totalInput = rawIn + cachedRead + cachedWrite;
+        }
+      } else if (hasSplitCacheKey || (rawIn !== undefined && cachedRead > rawIn)) {
+        totalInput = (rawIn ?? 0) + cachedRead + cachedWrite;
+      }
+    }
     const usage: TokenUsage | undefined =
-      inTok !== undefined || outTok !== undefined
+      rawIn !== undefined || rawOut !== undefined || cachedRead !== undefined
         ? {
-            inputTokens: inTok ?? 0,
-            outputTokens: outTok ?? 0,
-            ...(cachedTok !== undefined && cachedTok > 0 ? { cachedInputTokens: cachedTok } : {}),
+            inputTokens: totalInput,
+            outputTokens: (rawOut ?? 0) + rawThought,
+            ...(cachedRead !== undefined && cachedRead > 0
+              ? { cachedInputTokens: Math.min(cachedRead, totalInput) }
+              : {}),
           }
         : undefined;
 

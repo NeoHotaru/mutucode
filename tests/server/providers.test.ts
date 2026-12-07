@@ -807,13 +807,16 @@ rl.on('line', async (line) => {
             sessionId: msg.params.sessionId,
             update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: summary } },
           } });
-          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+          send({ jsonrpc: '2.0', id: msg.id, result: {
+            stopReason: 'end_turn',
+            usage: { totalTokens: 25000, inputTokens: 4000, cachedReadTokens: 16000, outputTokens: 3000, thoughtTokens: 2000 },
+          } });
         }
       });
     `, 'utf8');
 
     let streamed = '';
-    await runAcpTurn(process.execPath, [fakeAcp], {
+    const acpRes = await runAcpTurn(process.execPath, [fakeAcp], {
       member: { id: 'a1', provider: 'antigravity', model: 'default', label: 'Antigravity' },
       cwd: dir,
       prompt: 'Inspect screenshot',
@@ -823,5 +826,10 @@ rl.on('line', async (line) => {
       onDelta: (d) => { streamed += d; },
     });
     expect(streamed).toBe(`TXT|IMG:image/png:${Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64')}`);
+    expect(acpRes.usage).toEqual({
+      inputTokens: 20000,
+      outputTokens: 5000,
+      cachedInputTokens: 16000,
+    });
   });
 });

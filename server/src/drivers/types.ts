@@ -23,8 +23,10 @@ export interface AgentRunResult {
   output?: string;
   /** True when the provider actually resumed member.sessionId; false when a fresh session was used */
   resumed?: boolean;
-  /** Real token/cache telemetry reported by the provider (omitted when unavailable) */
+  /** Real per-turn token/cache telemetry reported by the provider (omitted when unavailable) */
   usage?: TokenUsage;
+  /** Running session cumulative usage for CLIs that report session-wide totals (e.g. Codex) */
+  cumulativeUsage?: TokenUsage;
 }
 
 export interface AgentDriver {

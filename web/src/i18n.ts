@@ -537,6 +537,9 @@ const en = {
   attachmentTooMany: 'At most {max} attachments per message',
   attachmentCountBadge: '{n} attachment(s)',
   initialTaskAttachments: 'Initial task',
+  newCanvasInFolder: 'New canvas in {dir}',
+  collapseAllFolders: 'Collapse all folders',
+  expandAllFolders: 'Expand all folders',
 } as const;
 
 export type I18nKey = keyof typeof en;
@@ -1070,6 +1073,9 @@ const zh: Dict = {
   attachmentTooMany: '单条消息最多附加 {max} 个文件',
   attachmentCountBadge: '{n} 个附件',
   initialTaskAttachments: '初始任务',
+  newCanvasInFolder: '在 {dir} 中新建画布',
+  collapseAllFolders: '折叠全部文件夹',
+  expandAllFolders: '展开全部文件夹',
 };
 
 const ja: Dict = {
@@ -1601,6 +1607,9 @@ const ja: Dict = {
   attachmentTooMany: '1 メッセージあたり最大 {max} 件まで添付できます',
   attachmentCountBadge: '添付 {n} 件',
   initialTaskAttachments: '初期タスク',
+  newCanvasInFolder: '{dir} に新規キャンバスを作成',
+  collapseAllFolders: 'すべてのフォルダを折りたたむ',
+  expandAllFolders: 'すべてのフォルダを展開',
 };
 
 const DICTS: Record<Lang, Dict> = { en, zh, ja };

@@ -1230,11 +1230,31 @@ export class CliAgentDriver implements AgentDriver {
         }
       }
       const resumed = Boolean(member.sessionId && (!output.sessionId || output.sessionId === member.sessionId));
+      let turnUsage = output.usage;
+      let cumulativeUsage: AgentRunResult['cumulativeUsage'];
+      if (member.provider === 'codex' && output.usage) {
+        cumulativeUsage = { ...output.usage };
+        const prev = resumed ? member.lastCumulativeUsage : undefined;
+        if (prev && output.usage.inputTokens >= prev.inputTokens && output.usage.outputTokens >= prev.outputTokens) {
+          const deltaIn = output.usage.inputTokens - prev.inputTokens;
+          const deltaOut = output.usage.outputTokens - prev.outputTokens;
+          const deltaCached = Math.max(0, (output.usage.cachedInputTokens ?? 0) - (prev.cachedInputTokens ?? 0));
+          turnUsage = {
+            inputTokens: deltaIn,
+            outputTokens: deltaOut,
+            ...(deltaCached > 0 ? { cachedInputTokens: Math.min(deltaCached, deltaIn) } : {}),
+            ...(output.usage.costUsd !== undefined
+              ? { costUsd: Math.max(0, Number((output.usage.costUsd - (prev.costUsd ?? 0)).toFixed(6))) }
+              : {}),
+          };
+        }
+      }
       return {
         sessionId: output.sessionId,
         output: finalOutput,
         resumed,
-        ...(output.usage ? { usage: output.usage } : {}),
+        ...(turnUsage ? { usage: turnUsage } : {}),
+        ...(cumulativeUsage ? { cumulativeUsage } : {}),
       };
     } finally {
       signal.removeEventListener('abort', abort);

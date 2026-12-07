@@ -409,11 +409,16 @@ export class DagEngine {
     Object.assign(node, request);
     if (previousCwd !== node.cwd || previousWorktree !== node.useWorktree
       || previousPermission !== (node.permissionMode ?? 'workspace')) {
-      node.members = node.members.map(({ sessionId: _, ...member }) => member);
+      node.members = node.members.map(({ sessionId: _, lastCumulativeUsage: _u, ...member }) => member);
     } else if (request.members) {
       node.members = request.members.map((member) => {
         const match = previousMembers.find((old) => old.id === member.id && old.provider === member.provider && old.model === member.model);
-        return member.sessionId || !match?.sessionId ? member : { ...member, sessionId: match.sessionId };
+        if (!match) return member;
+        return {
+          ...member,
+          ...(!member.sessionId && match.sessionId ? { sessionId: match.sessionId } : {}),
+          ...(!member.lastCumulativeUsage && match.lastCumulativeUsage ? { lastCumulativeUsage: match.lastCumulativeUsage } : {}),
+        };
       });
     }
     this.publish(canvas);
@@ -1083,7 +1088,11 @@ export class DagEngine {
     const config = {
       ...node,
       cwd: this.baseDirectory(canvas, node),
-      members: node.members.map((member) => ({ ...member, sessionId: preserveSessions ? member.sessionId : undefined })),
+      members: node.members.map((member) => ({
+        ...member,
+        sessionId: preserveSessions ? member.sessionId : undefined,
+        lastCumulativeUsage: preserveSessions ? member.lastCumulativeUsage : undefined,
+      })),
     };
     const smartUpstream = (this.getSettings?.()?.upstreamContextMode ?? 'smart') === 'smart';
     const inputs = parents.map((parent) => ({
@@ -1453,8 +1462,12 @@ export class DagEngine {
                   ? 'Synthesize the critiques from the previous round and refine the solution.'
                   : 'Review the previous contributions, critique weaknesses, and improve the solution.';
           const conciseRule =
-            conciseDebate && isDebateReviewer && !isFinalRoundLastSpeaker && !isEarlyConverger
-              ? 'Be concise: state only concrete bugs, missing edge cases, or disagreements; skip repeating points you agree with.'
+            conciseDebate && config.councilMode !== 'relay' && isMultiRoundDebate && !isFinalRoundLastSpeaker && !isEarlyConverger
+              ? isDebateReviewer
+                ? 'Be concise: state only concrete bugs, missing edge cases, or disagreements; skip repeating points you agree with.'
+                : index === 0 && round > 1
+                ? 'Be concise: update only the contested points and remaining gaps; do not repeat previously agreed material.'
+                : 'Be concise and structured: focus on key claims and reasoning without unnecessary padding.'
               : '';
           const consensusRule =
             isDebateReviewer && earlyConsensus && round < rounds
@@ -1821,12 +1834,15 @@ export class DagEngine {
       }
       // Only keep sessionId when the driver actually returned one (stateless providers like amp / non-loadSession ACP return undefined)
       const nextSessionId = result.sessionId !== undefined ? result.sessionId : (result.resumed ? sentSessionId : undefined);
+      const nextCumulativeUsage = nextSessionId ? (result.cumulativeUsage ?? member.lastCumulativeUsage) : undefined;
       member.sessionId = nextSessionId;
+      member.lastCumulativeUsage = nextCumulativeUsage;
       const current = node.members.find(({ id, provider, model }) =>
         id === member.id && provider === member.provider && model === member.model);
       if (current && this.baseDirectory(canvas, node) === config.cwd && node.useWorktree === config.useWorktree
         && (node.permissionMode ?? 'workspace') === (config.permissionMode ?? 'workspace')) {
         current.sessionId = nextSessionId;
+        current.lastCumulativeUsage = nextCumulativeUsage;
       }
       const resumed = result.resumed ?? Boolean(sentSessionId && nextSessionId && nextSessionId === sentSessionId);
       return { content: (result.output ?? message.content).trim(), resumed, messageId: message.id };

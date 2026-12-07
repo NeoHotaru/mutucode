@@ -438,6 +438,9 @@ export function App() {
           onSelectCanvas={selectCanvas}
           onSelectNode={openNode}
           onCreateCanvas={openCreateCanvasModal}
+          onCreateCanvasInDir={(workspaceDir) => {
+            void createCanvasWithOptions({ workspaceDir });
+          }}
           onCreateNode={createNodeFromSidebar}
           onDeleteCanvas={deleteCanvas}
           onRenameCanvas={renameCanvas}

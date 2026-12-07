@@ -328,6 +328,8 @@ export interface AgentMember {
   effort?: string; // e.g. 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'
   label: string; // e.g. 'Claude Opus 5.5' or custom role 'Reviewer'
   sessionId?: string; // native CLI session id for resume
+  /** Last cumulative session usage for providers whose CLI reports running session totals (e.g. Codex) */
+  lastCumulativeUsage?: TokenUsage;
 }
 
 export interface NodeMessage {
