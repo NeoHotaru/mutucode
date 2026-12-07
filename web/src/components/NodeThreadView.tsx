@@ -439,14 +439,35 @@ export function NodeThreadView({
       return;
     }
     const before = value.slice(0, caretPos);
-    const match = before.match(/(?:^|[\s，,。！？!?(（\[【;；:：])@([^\s@]*)$/);
+    // Allow @ (and full-width ＠) after start-of-text, whitespace, punctuation, or CJK characters;
+    // block only ASCII email-like prefixes (e.g. user@example.com).
+    const match = before.match(/(?:^|[^A-Za-z0-9._])([@＠])([^\s@＠]*)$/);
     if (match) {
-      const query = match[1] ?? '';
-      setMentionQuery({ start: caretPos - query.length - 1, end: caretPos, query });
+      const query = match[2] ?? '';
+      const atPos = caretPos - query.length - 1;
+      setMentionQuery({ start: atPos, end: caretPos, query });
       setMentionIndex(0);
     } else {
       setMentionQuery(null);
     }
+  };
+
+  const triggerMentionPicker = () => {
+    const el = composerRef.current;
+    if (!el || canvas.nodes.length <= 1) return;
+    const start = el.selectionStart ?? text.length;
+    const end = el.selectionEnd ?? text.length;
+    const prevChar = start > 0 ? text[start - 1] : '';
+    const needSpace = Boolean(prevChar && /[A-Za-z0-9._]/.test(prevChar));
+    const inserted = needSpace ? ' @' : '@';
+    const nextText = `${text.slice(0, start)}${inserted}${text.slice(end)}`;
+    const nextCaret = start + inserted.length;
+    setText(nextText);
+    syncMentionFromInput(nextText, nextCaret);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(nextCaret, nextCaret);
+    });
   };
 
   const insertMention = (target: CanvasNodeData) => {
@@ -1325,7 +1346,7 @@ export function NodeThreadView({
       {mentionQuery && mentionCandidates.length > 0 && (
         <div
           onMouseDown={(e) => e.preventDefault()}
-          className="absolute bottom-full left-3 z-40 mb-1.5 max-h-[240px] w-[320px] max-w-[calc(100%-24px)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--popover)] p-1.5 text-[var(--popover-foreground)] shadow-[var(--shadow-float)]"
+          className="absolute bottom-full left-3 z-50 mb-1.5 max-h-[240px] w-[320px] max-w-[calc(100%-24px)] overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--popover)] p-1.5 text-[var(--popover-foreground)] shadow-[var(--shadow-float)]"
         >
           {(['downstream', 'other'] as const).map((grp) => {
             const items = mentionCandidates
@@ -1464,6 +1485,9 @@ export function NodeThreadView({
           setText(next);
           syncMentionFromInput(next, e.target.selectionStart);
         }}
+        onCompositionEnd={(e) => {
+          syncMentionFromInput(e.currentTarget.value, e.currentTarget.selectionStart);
+        }}
         onPaste={onComposerPaste}
         onClick={(e) => syncMentionFromInput(e.currentTarget.value, e.currentTarget.selectionStart)}
         onKeyUp={(e) => {
@@ -1597,6 +1621,23 @@ export function NodeThreadView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          {canvas.nodes.length > 1 && (
+            <button
+              type="button"
+              disabled={submitting}
+              onMouseDown={(e) => e.preventDefault()}
+              onClick={triggerMentionPicker}
+              title={t('mentionDownstreamHeading')}
+              aria-label={t('mentionDownstreamHeading')}
+              className={cn(
+                'grid h-7 w-7 place-items-center rounded-md border border-transparent text-[var(--muted-foreground)] transition-colors hover:bg-[var(--foreground)]/[0.06] hover:text-[var(--foreground)] disabled:opacity-40',
+                mentionQuery && 'border-[var(--border)] bg-[var(--secondary)] text-[var(--foreground)]',
+              )}
+            >
+              <AtSign size={13} />
+            </button>
+          )}
+
           <button
             type="button"
             disabled={submitting || uploadingCount > 0}
