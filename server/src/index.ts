@@ -100,7 +100,7 @@ export function createNodeMeshServer(options: NodeMeshServerOptions = {}) {
   });
   // The request gate also handles CORS preflights before reaching this middleware.
   app.use('/api', cors({ origin: true }));
-  app.use('/api', express.json({ limit: '8mb' }), createApi(engine, settings));
+  app.use('/api', express.json({ limit: '20mb' }), createApi(engine, settings));
   app.use('/api', (_req, _res, next) => { next(new ApiError(404, 'Endpoint not found.')); });
 
   // Serve built frontend bundle when running in single-port production mode (`pnpm build && pnpm start`)

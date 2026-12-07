@@ -1,10 +1,71 @@
-import type { ActivityKind, ActivityStatus, ProviderId, ToolActivity } from '../../../shared/types';
+import type { ActivityKind, ActivityStatus, ProviderId, TokenUsage, ToolActivity } from '../../../shared/types';
 
 type JsonRecord = Record<string, unknown>;
 
 const record = (value: unknown): JsonRecord =>
   value !== null && typeof value === 'object' && !Array.isArray(value) ? (value as JsonRecord) : {};
 const str = (value: unknown): string => (typeof value === 'string' ? value : '');
+const num = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) ? value : undefined;
+
+function extractUsage(event: JsonRecord): TokenUsage | undefined {
+  const part = record(event.part);
+  const src =
+    Object.keys(record(event.usage)).length > 0
+      ? record(event.usage)
+      : Object.keys(record(event.stats)).length > 0
+      ? record(event.stats)
+      : Object.keys(record(part.tokens)).length > 0
+      ? record(part.tokens)
+      : Object.keys(record(part.usage)).length > 0
+      ? record(part.usage)
+      : null;
+  if (!src) return undefined;
+
+  const cacheObj = record(src.cache);
+  const detailsObj = record(src.prompt_tokens_details);
+  const isAnthropicShape =
+    num(src.cache_read_input_tokens) !== undefined || num(src.cache_creation_input_tokens) !== undefined;
+  const rawInput =
+    num(src.input_tokens) ??
+    num(src.prompt_tokens) ??
+    num(src.input) ??
+    num(src.inputTokens);
+  const cacheRead =
+    num(src.cache_read_input_tokens) ??
+    num(src.cached_input_tokens) ??
+    num(src.prompt_cache_hit_tokens) ??
+    num(src.cached) ??
+    num(cacheObj.read) ??
+    num(detailsObj.cached_tokens);
+  const cacheCreate = num(src.cache_creation_input_tokens) ?? num(cacheObj.write);
+  const outputTokens =
+    num(src.output_tokens) ??
+    num(src.completion_tokens) ??
+    num(src.output) ??
+    num(src.outputTokens);
+  const costUsd =
+    num(event.total_cost_usd) ??
+    num(event.cost_usd) ??
+    num(part.cost) ??
+    num(src.cost_usd);
+
+  if (rawInput === undefined && outputTokens === undefined && cacheRead === undefined) return undefined;
+  const isSplitCacheShape =
+    isAnthropicShape ||
+    (cacheRead !== undefined && rawInput !== undefined && cacheRead > rawInput);
+  const inputTokens = isSplitCacheShape
+    ? (rawInput ?? 0) + (cacheRead ?? 0) + (cacheCreate ?? 0)
+    : (rawInput ?? 0);
+  if (inputTokens <= 0 && (outputTokens ?? 0) <= 0) return undefined;
+
+  return {
+    inputTokens,
+    outputTokens: outputTokens ?? 0,
+    ...(cacheRead !== undefined && cacheRead > 0 ? { cachedInputTokens: cacheRead } : {}),
+    ...(costUsd !== undefined && costUsd >= 0 ? { costUsd } : {}),
+  };
+}
 
 function textBlocks(content: unknown): string[] {
   if (typeof content === 'string') return [content];
@@ -101,6 +162,7 @@ export class AgentOutput {
   sessionId?: string;
   error?: string;
   finalOutput?: string;
+  usage?: TokenUsage;
   private emitted = false;
   private plainText = false;
   private readonly partialBlocks = new Map<number, string>();
@@ -215,6 +277,25 @@ export class AgentOutput {
         this.geminiStyle(event);
         this.claude(event);
         break;
+    }
+    if (type === 'result' || type === 'turn.completed' || type === 'step_finish') {
+      const parsedUsage = extractUsage(event);
+      if (parsedUsage) {
+        if (type === 'step_finish' && this.usage) {
+          this.usage = {
+            inputTokens: this.usage.inputTokens + parsedUsage.inputTokens,
+            outputTokens: this.usage.outputTokens + parsedUsage.outputTokens,
+            ...((this.usage.cachedInputTokens ?? 0) + (parsedUsage.cachedInputTokens ?? 0) > 0
+              ? { cachedInputTokens: (this.usage.cachedInputTokens ?? 0) + (parsedUsage.cachedInputTokens ?? 0) }
+              : {}),
+            ...(this.usage.costUsd !== undefined || parsedUsage.costUsd !== undefined
+              ? { costUsd: (this.usage.costUsd ?? 0) + (parsedUsage.costUsd ?? 0) }
+              : {}),
+          };
+        } else {
+          this.usage = parsedUsage;
+        }
+      }
     }
     if (type === 'result') {
       const result = str(event.result);

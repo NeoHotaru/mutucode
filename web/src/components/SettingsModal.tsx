@@ -27,10 +27,12 @@ import type {
   AppSettings,
   BrowserViewportMode,
   ChatWidthMode,
+  ConsensusVoteThreshold,
   CouncilMode,
   DetectedProvider,
   PermissionMode,
   PreferredEditor,
+  UpstreamContextMode,
 } from '../../../shared/types';
 import { api } from '../api';
 import { LANGS, useI18n } from '../i18n';
@@ -688,6 +690,51 @@ export function SettingsModal({ open, providers, activeWorkspaceDir, onProviders
       ),
     },
     {
+      id: 'debateConsensusVote',
+      section: 'orchestration',
+      title: t('settingsConsensusVote'),
+      description: t('settingsConsensusVoteDesc'),
+      keywords: 'vote ratification consensus veto debate',
+      control: (
+        <Switch
+          checked={Boolean(settings.debateConsensusVote)}
+          disabled={!settings.debateEarlyConsensus}
+          onCheckedChange={(v) => patch({ debateConsensusVote: v })}
+        />
+      ),
+    },
+    {
+      id: 'debateVoteThreshold',
+      section: 'orchestration',
+      title: t('settingsVoteThreshold'),
+      description: t('settingsVoteThresholdDesc'),
+      keywords: 'vote threshold unanimous majority veto',
+      control: (
+        <SelectMenu<ConsensusVoteThreshold>
+          value={settings.debateVoteThreshold ?? 'unanimous'}
+          minWidth={176}
+          onChange={(v) => patch({ debateVoteThreshold: v })}
+          options={[
+            { value: 'unanimous', label: t('voteUnanimous') },
+            { value: 'majority', label: t('voteMajority') },
+          ]}
+        />
+      ),
+    },
+    {
+      id: 'conciseDebate',
+      section: 'orchestration',
+      title: t('settingsConciseDebate'),
+      description: t('settingsConciseDebateDesc'),
+      keywords: 'concise token save debate output',
+      control: (
+        <Switch
+          checked={settings.conciseDebate ?? true}
+          onCheckedChange={(v) => patch({ conciseDebate: v })}
+        />
+      ),
+    },
+    {
       id: 'autoCascadeDownstream',
       section: 'orchestration',
       title: t('settingsAutoCascade'),
@@ -730,6 +777,24 @@ export function SettingsModal({ open, providers, activeWorkspaceDir, onProviders
             value: String(n),
             label: n === 0 ? t('unlimited') : String(n),
           }))}
+        />
+      ),
+    },
+    {
+      id: 'upstreamContextMode',
+      section: 'orchestration',
+      title: t('settingsUpstreamMode'),
+      description: t('settingsUpstreamModeDesc'),
+      keywords: 'upstream token smart slim full handoff',
+      control: (
+        <SelectMenu<UpstreamContextMode>
+          value={settings.upstreamContextMode ?? 'smart'}
+          minWidth={176}
+          onChange={(v) => patch({ upstreamContextMode: v })}
+          options={[
+            { value: 'smart', label: t('upstreamModeSmart') },
+            { value: 'full', label: t('upstreamModeFull') },
+          ]}
         />
       ),
     },
@@ -1257,6 +1322,11 @@ export function SettingsModal({ open, providers, activeWorkspaceDir, onProviders
                       <SettingRow {...row('defaultCouncilMode')} />
                       <SettingRow {...row('defaultCouncilRounds')} />
                       <SettingRow {...row('debateEarlyConsensus')} />
+                      {settings.debateEarlyConsensus && <SettingRow {...row('debateConsensusVote')} />}
+                      {settings.debateEarlyConsensus && settings.debateConsensusVote && (
+                        <SettingRow {...row('debateVoteThreshold')} />
+                      )}
+                      <SettingRow {...row('conciseDebate')} />
                     </SettingGroup>
                   </SettingSection>
                   <SettingSection title={t('settingsSubDagExecution')}>
@@ -1264,6 +1334,7 @@ export function SettingsModal({ open, providers, activeWorkspaceDir, onProviders
                       <SettingRow {...row('autoCascadeDownstream')} />
                       <SettingRow {...row('maxReworkRounds')} />
                       <SettingRow {...row('maxConcurrentNodes')} />
+                      <SettingRow {...row('upstreamContextMode')} />
                       <SettingRow {...row('upstreamMaxChars')} />
                       <SettingRow {...row('injectUpstreamGitStatus')} />
                       <SettingRow {...row('nodeTimeoutMinutes')} />

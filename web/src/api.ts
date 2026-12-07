@@ -23,6 +23,8 @@ import type {
   SendNodeChatRequest,
   ServerWsEvent,
   UpdateNodeRequest,
+  UploadAttachmentRequest,
+  UploadAttachmentResponse,
   WorkspaceChangesResponse,
   WorkspaceDiffResponse,
   WorkspaceFileContentResponse,
@@ -166,6 +168,8 @@ export const api = {
   stopNode: (canvasId: string, nodeId: string) => request<{ ok: true }>('POST', `${n(canvasId, nodeId)}/stop`),
   chat: (canvasId: string, nodeId: string, body: SendNodeChatRequest) =>
     request<{ ok: true; queued?: boolean }>('POST', `${n(canvasId, nodeId)}/chat`, body),
+  uploadAttachment: (canvasId: string, body: UploadAttachmentRequest) =>
+    request<UploadAttachmentResponse>('POST', `${c(canvasId)}/attachments`, body),
   cancelQueuedMessage: (canvasId: string, nodeId: string, queuedId: string) =>
     request<{ ok: true; canvas: CanvasDocument }>('DELETE', `${n(canvasId, nodeId)}/queue/${enc(queuedId)}`),
   promoteQueuedMessage: (canvasId: string, nodeId: string, queuedId: string) =>

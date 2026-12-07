@@ -1,10 +1,12 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { stat } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import type {
   AgentMember, AppSettings, CanvasDocument, CanvasEdgeData, CanvasNodeData, CreateCanvasRequest, CreateNodeRequest,
-  MergeNodesRequest, NodeMessage, PermissionMode, QueuedNodeMessage, SendNodeChatRequest, ServerWsEvent, UpdateNodeRequest,
+  MergeNodesRequest, MessageAttachment, NodeMessage, PermissionMode, QueuedNodeMessage, SendNodeChatRequest, ServerWsEvent, TokenUsage,
+  UpdateNodeRequest,
 } from '../../shared/types';
+import { buildAttachmentsPromptBlock, deleteCanvasAttachments } from './attachments';
 import { ProcessTerminationError, type AgentDriver } from './drivers';
 import { CanvasStore, now } from './store';
 import { ensureWorktree, gitStatus, removeWorktree } from './worktree';
@@ -41,9 +43,92 @@ type QueuedRun = {
 const permissionRank: Record<PermissionMode, number> = { plan: 0, workspace: 1, full: 2 };
 const handoffReview = 'Review the upstream output and run this node directly to authorize the handoff.';
 
-const configured = (node: CanvasNodeData) => node.kind !== 'blank' && node.members.length > 0 && Boolean(node.prompt.trim());
+const configured = (node: CanvasNodeData) =>
+  node.kind !== 'blank' && node.members.length > 0 && (Boolean(node.prompt.trim()) || Boolean(node.promptAttachments?.length));
 const point = (nodeId: string, edges: CanvasEdgeData[]) => edges.filter((edge) => edge.target === nodeId);
 const xml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+
+/** Head+tail truncation so final conclusions/syntheses at the end of long outputs are never chopped off. */
+export function truncateHeadTail(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const omitted = text.length - maxChars;
+  const headLen = Math.max(200, Math.floor(maxChars * 0.62));
+  const tailLen = Math.max(120, maxChars - headLen);
+  return `${text.slice(0, headLen).trimEnd()}\n... (omitted ${omitted} chars) ...\n${text.slice(-tailLen).trimStart()}`;
+}
+
+function hashUpstreamData(parents: UpstreamInput[]): string {
+  if (!parents.length) return '';
+  const payload = parents.map((p) => [p.id, p.title, p.lastOutput, p.delegatedTask ?? '']);
+  return createHash('sha256').update(JSON.stringify(payload)).digest('hex').slice(0, 16);
+}
+
+function capThreadHistory(messages: NodeMessage[], maxChars = 8_000, maxMessages = 12): string {
+  const nonEmpty = messages.filter(({ content, attachments }) => Boolean(content.trim() || attachments?.length));
+  if (!nonEmpty.length) return '';
+  const recent = nonEmpty.slice(-maxMessages);
+  const perMsgBudget = Math.max(600, Math.floor(maxChars / recent.length));
+  const rendered: string[] = [];
+  let total = 0;
+  for (let i = recent.length - 1; i >= 0; i -= 1) {
+    const m = recent[i];
+    const attachSummary = m.attachments?.length
+      ? `[Attachments: ${m.attachments.map((a) => `${a.name} (${a.kind}, path: ${a.path})`).join('; ')}]`
+      : '';
+    const textPart = m.content.trim() ? truncateHeadTail(m.content, perMsgBudget) : '';
+    const body = [attachSummary, textPart].filter(Boolean).join('\n');
+    const block = `<message sender="${xml(m.senderLabel)}">\n${xml(body)}\n</message>`;
+    if (rendered.length > 0 && total + block.length > maxChars) break;
+    rendered.unshift(block);
+    total += block.length;
+  }
+  return rendered.join('\n');
+}
+
+function addUsage(a?: TokenUsage, b?: TokenUsage): TokenUsage | undefined {
+  if (!a) return b ? { ...b } : undefined;
+  if (!b) return { ...a };
+  const cached = (a.cachedInputTokens ?? 0) + (b.cachedInputTokens ?? 0);
+  const cost =
+    a.costUsd !== undefined || b.costUsd !== undefined ? (a.costUsd ?? 0) + (b.costUsd ?? 0) : undefined;
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    ...(cached > 0 ? { cachedInputTokens: cached } : {}),
+    ...(cost !== undefined ? { costUsd: Number(cost.toFixed(6)) } : {}),
+  };
+}
+
+/**
+ * Window a council transcript for cold/stateless speakers:
+ * keeps the current and immediately preceding round verbatim, and compresses earlier rounds
+ * to each round's opener entry capped at 1,200 chars to avoid O((N*R)^2) growth.
+ */
+function windowTranscript(entries: string[], currentRound: number): string {
+  if (!entries.length) return '';
+  if (currentRound <= 2) return entries.join('\n');
+  const seenOlderRound = new Set<number>();
+  const kept: string[] = [];
+  for (const entry of entries) {
+    const m = /round="(\d+)"/.exec(entry);
+    const r = m ? Number(m[1]) : currentRound;
+    if (r >= currentRound - 1) {
+      kept.push(entry);
+    } else if (!seenOlderRound.has(r)) {
+      seenOlderRound.add(r);
+      kept.push(truncateHeadTail(entry, 1_200));
+    }
+  }
+  return kept.join('\n');
+}
+
+function parseVoteVerdict(raw: string): { vote: 'approve' | 'reject'; clean: string; reason: string } {
+  const tags = [...raw.matchAll(/\[(APPROVE|REJECT)\]/gi)];
+  const lastTag = tags.at(-1)?.[1]?.toUpperCase();
+  const vote: 'approve' | 'reject' = lastTag === 'APPROVE' ? 'approve' : 'reject';
+  const clean = raw.replace(/\s*\[(?:APPROVE|REJECT)\]\s*/gi, ' ').trim();
+  return { vote, clean: clean || (vote === 'approve' ? 'Approved.' : 'Rejected without details.'), reason: clean };
+}
 const errorMessage = (error: unknown) => error instanceof Error ? error.message : String(error);
 
 const DELEGATE_BLOCK_RE = /<delegate\s+(?:to|target)=["']([^"']+)["']\s*>([\s\S]*?)<\/delegate>/gi;
@@ -116,7 +201,8 @@ export function parseDelegations(output: string, children: CanvasNodeData[]): Re
         return Boolean(title) && (title.includes(low) || low.includes(title));
       });
     if (child) {
-      result[child.id] = result[child.id] ? `${result[child.id]}\n\n${taskBody}` : taskBody;
+      // Latest speaker wins per target child so multi-round councils don't stack duplicate task blocks
+      result[child.id] = taskBody;
     }
   }
   return Object.keys(result).length > 0 ? result : undefined;
@@ -370,6 +456,7 @@ export class DagEngine {
       await this.cleanWorktree(node);
       this.suppressed.delete(node.id);
     }
+    deleteCanvasAttachments(this.store.dataDir, canvas.id);
     this.store.delete(canvas.id);
   }
 
@@ -410,6 +497,17 @@ export class DagEngine {
       target.prompt = request.prompt ?? [
         { title: target.title, prompt: target.prompt }, { title: source.title, prompt: source.prompt },
       ].filter(({ prompt }) => prompt.trim()).map(({ title, prompt }) => `## ${title}\n${prompt.trim()}`).join('\n\n');
+      if (source.promptAttachments?.length) {
+        const mergedAtts = [...(target.promptAttachments ?? [])];
+        const seenAttPaths = new Set(mergedAtts.map((a) => a.path));
+        for (const att of source.promptAttachments) {
+          if (!seenAttPaths.has(att.path)) {
+            seenAttPaths.add(att.path);
+            mergedAtts.push(att);
+          }
+        }
+        target.promptAttachments = mergedAtts.slice(0, 10);
+      }
       target.title = request.title ?? target.title;
       target.councilMode = request.councilMode ?? target.councilMode;
       target.councilRounds = request.councilRounds ?? target.councilRounds;
@@ -450,6 +548,7 @@ export class DagEngine {
     if (node.kind === 'blank' || node.members.length === 0) return false;
     return (
       Boolean(node.prompt.trim()) ||
+      Boolean(node.promptAttachments?.length) ||
       Boolean(this.incomingDelegatedTask(canvas, node.id)) ||
       this.hasConfiguredAncestor(canvas, node.id)
     );
@@ -554,6 +653,7 @@ export class DagEngine {
         const queuedMessage: QueuedNodeMessage = {
           id: randomUUID(),
           message: request.message,
+          ...(request.attachments?.length ? { attachments: request.attachments } : {}),
           ...(request.targetMemberId ? { targetMemberId: request.targetMemberId } : {}),
           createdAt: now(),
         };
@@ -579,11 +679,17 @@ export class DagEngine {
       }
       // If steering mid-council (to @all), inject steering note into saved checkpoint transcript so debate continues from here
       if (node.kind === 'council' && node.councilCheckpoint && !request.targetMemberId) {
+        const steerXmlBody = [
+          request.message.trim() ? xml(request.message.trim()) : '',
+          buildAttachmentsPromptBlock(request.attachments),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
         node.councilCheckpoint = {
           ...node.councilCheckpoint,
           transcript: [
             ...node.councilCheckpoint.transcript,
-            `<message sender="User (Mid-run Steer)">\n${xml(request.message)}\n</message>`,
+            `<message sender="User (Mid-run Steer)">\n${steerXmlBody}\n</message>`,
           ],
           roundAgreements: 0,
         };
@@ -592,7 +698,12 @@ export class DagEngine {
 
     const history = node.messages.slice();
     this.addMessage(canvas, node, {
-      id: randomUUID(), role: 'user', senderLabel: 'You', content: request.message, createdAt: now(),
+      id: randomUUID(),
+      role: 'user',
+      senderLabel: 'You',
+      content: request.message,
+      ...(request.attachments?.length ? { attachments: request.attachments } : {}),
+      createdAt: now(),
     });
     this.resumeBranch(canvas, [node.id]);
     this.pendingQueue.delete(node.id);
@@ -620,6 +731,7 @@ export class DagEngine {
     this.publish(canvas);
     await this.chat(canvas, node, {
       message: target.message,
+      ...(target.attachments?.length ? { attachments: target.attachments } : {}),
       targetMemberId: target.targetMemberId,
       mode: 'steer',
     });
@@ -892,19 +1004,33 @@ export class DagEngine {
     this.emitMessage(canvas, node, message);
   }
 
-  private async upstreamContext(parents: UpstreamInput[]): Promise<string> {
-    if (!parents.length) return '';
+  private async upstreamContext(parents: UpstreamInput[]): Promise<{
+    contextBody: string;
+    reworkProtocol: string;
+    gitDelta: string;
+    dataHash: string;
+  }> {
+    if (!parents.length) {
+      return { contextBody: '', reworkProtocol: '', gitDelta: '', dataHash: '' };
+    }
     const settings = this.getSettings?.();
+    const smartMode = (settings?.upstreamContextMode ?? 'smart') === 'smart';
     const perParentMax = settings?.upstreamMaxChars ?? 12_000;
     const totalBudget = Math.max(perParentMax, Math.min(perParentMax * 3, 48_000));
     const maxChars =
       parents.length <= 3 ? perParentMax : Math.max(2_500, Math.floor(totalBudget / parents.length));
     const includeGit = settings?.injectUpstreamGitStatus ?? true;
     const delegatedBlocks: string[] = [];
+    const gitEntries: string[] = [];
     const inputs = await Promise.all(parents.map(async ({ id, title, model, lastOutput, delegatedTask, cwd, hasManagedWorktree }) => {
       const status = includeGit ? await gitStatus(cwd, hasManagedWorktree) : undefined;
+      if (status && status !== '(clean)') {
+        gitEntries.push(`<git_status parent="${xml(title || id)}">\n${xml(status)}\n</git_status>`);
+      }
       const sharedOutput = delegatedTask ? stripDelegateBlocks(lastOutput) : lastOutput;
-      const trimmed = sharedOutput.length > maxChars ? `${sharedOutput.slice(0, maxChars)}\n... (truncated to ${maxChars} chars)` : sharedOutput;
+      // When the parent already emitted a targeted <delegated_task>, keep its background summary compact in smart mode
+      const effectiveMax = smartMode && delegatedTask ? Math.min(maxChars, 2_500) : maxChars;
+      const trimmed = truncateHeadTail(sharedOutput, effectiveMax);
       if (delegatedTask) {
         delegatedBlocks.push(
           `<delegated_task from="${xml(title)}" parent_id="${xml(id)}">\n${xml(delegatedTask)}\n</delegated_task>`,
@@ -932,11 +1058,16 @@ export class DagEngine {
       '</rework>',
       '</rework_protocol>',
     ].join('\n');
-    return [
+    const contextBody = [
       ...delegatedBlocks,
       `<upstream_context>\n${inputs.join('\n')}\n</upstream_context>`,
-      reworkProtocol,
     ].join('\n\n');
+    return {
+      contextBody,
+      reworkProtocol,
+      gitDelta: gitEntries.join('\n'),
+      dataHash: hashUpstreamData(parents),
+    };
   }
 
   private start(
@@ -954,11 +1085,12 @@ export class DagEngine {
       cwd: this.baseDirectory(canvas, node),
       members: node.members.map((member) => ({ ...member, sessionId: preserveSessions ? member.sessionId : undefined })),
     };
+    const smartUpstream = (this.getSettings?.()?.upstreamContextMode ?? 'smart') === 'smart';
     const inputs = parents.map((parent) => ({
       id: parent.id,
       title: parent.title,
       model: parent.members.map(({ model }) => model).join(', '),
-      lastOutput: latestNodeOutput(parent),
+      lastOutput: (smartUpstream && parent.handoffOutput) ? parent.handoffOutput : latestNodeOutput(parent),
       delegatedTask: parent.delegatedTasks?.[node.id],
       cwd: (parent.useWorktree && parent.worktreePath) || this.baseDirectory(canvas, parent),
       hasManagedWorktree: Boolean(parent.worktreePath),
@@ -969,9 +1101,21 @@ export class DagEngine {
     node.livePreview = '';
     if (!chat) {
       node.lastOutput = '';
+      node.handoffOutput = undefined;
       node.delegatedTasks = undefined;
+      if (!resumeCheckpoint) {
+        node.lastInjectedContextHash = undefined;
+        node.memberInjectedContextHash = undefined;
+      }
     }
-    const summarySource = chat?.request.message || config.prompt;
+    const summarySource =
+      chat?.request.message?.trim() ||
+      config.prompt.trim() ||
+      (chat?.request.attachments?.length
+        ? chat.request.attachments.map((a) => a.name).join(', ')
+        : config.promptAttachments?.length
+        ? config.promptAttachments.map((a) => a.name).join(', ')
+        : '');
     const summary = summarizeTaskTitle(summarySource);
     let renamed = false;
     if (summary && isDefaultCanvasName(canvas.name, canvas.workspaceDir)) {
@@ -1032,7 +1176,8 @@ export class DagEngine {
         }
       }
       signal.throwIfAborted();
-      const context = await this.upstreamContext(parents);
+      const upstream = await this.upstreamContext(parents);
+      const upstreamChanged = Boolean(upstream.contextBody && upstream.dataHash !== node.lastInjectedContextHash);
       const customInstr = settings?.customInstructions?.trim();
       const instrBlock = customInstr ? `<custom_instructions>\n${xml(customInstr)}\n</custom_instructions>` : '';
       const children = canvas.edges
@@ -1040,29 +1185,36 @@ export class DagEngine {
         .map((e) => canvas.nodes.find((n) => n.id === e.target))
         .filter((n): n is CanvasNodeData => Boolean(n));
       const downstreamGuide = !chat ? buildDownstreamGuide(children) : '';
+      const initialAttachBlock = buildAttachmentsPromptBlock(config.promptAttachments);
       const basePrompt =
         config.prompt.trim() ||
-        (parents.some((p) => Boolean(p.delegatedTask))
+        (initialAttachBlock
+          ? 'Analyze the attached file(s) and address them thoroughly.'
+          : parents.some((p) => Boolean(p.delegatedTask))
           ? 'Execute the specific instructions in <delegated_task> assigned to you by your upstream node.'
           : parents.length > 0
           ? `Synthesize and continue from the upstream node output(s) to fulfill your role ("${config.title || config.id}").`
           : '');
-      const prompt = [instrBlock, basePrompt, context, downstreamGuide].filter(Boolean).join('\n\n');
-      const output = await this.runMembers(canvas, node, config, cwd, prompt, context, parents, signal, chat);
+      const baseTaskPrefix = [instrBlock, basePrompt, initialAttachBlock, upstream.contextBody].filter(Boolean).join('\n\n');
+      const { fullOutput, handoffOutput } = await this.runMembers(
+        canvas, node, config, cwd, baseTaskPrefix, upstream, downstreamGuide, upstreamChanged, parents, signal, chat,
+      );
       signal.throwIfAborted();
       const runMode = config.permissionMode ?? 'workspace';
       const sameHandoffScope = node.lastRunPermissionMode === runMode && node.lastRunWorkspace === config.cwd;
-      node.lastOutput = output;
+      node.lastOutput = fullOutput;
+      node.handoffOutput = handoffOutput;
+      if (upstream.dataHash) node.lastInjectedContextHash = upstream.dataHash;
       node.lastRunPermissionMode = runMode;
       node.lastRunWorkspace = config.cwd;
       const latestChildren = canvas.edges
         .filter((e) => e.source === node.id)
         .map((e) => canvas.nodes.find((n) => n.id === e.target))
         .filter((n): n is CanvasNodeData => Boolean(n));
-      const nextDelegations = parseDelegations(output, latestChildren);
+      const nextDelegations = parseDelegations(fullOutput, latestChildren);
       if (nextDelegations || !chat || !sameHandoffScope) node.delegatedTasks = nextDelegations;
       const currentParents = this.parents(canvas, node.id);
-      const reworks = parseReworks(output, currentParents);
+      const reworks = parseReworks(fullOutput, currentParents);
       parsedReworks = reworks;
       node.reworkRequest = reworks[0] ? { ...reworks[0], createdAt: now() } : undefined;
       node.status = 'done';
@@ -1093,6 +1245,7 @@ export class DagEngine {
           this.publish(canvas);
           void this.chat(canvas, node, {
             message: nextQueued.message,
+            ...(nextQueued.attachments?.length ? { attachments: nextQueued.attachments } : {}),
             targetMemberId: nextQueued.targetMemberId,
             mode: 'auto',
           });
@@ -1146,21 +1299,38 @@ export class DagEngine {
   }
 
   private async runMembers(
-    canvas: CanvasDocument, node: CanvasNodeData, config: CanvasNodeData & { cwd: string }, cwd: string, prompt: string,
-    context: string, parents: UpstreamInput[], signal: AbortSignal,
+    canvas: CanvasDocument,
+    node: CanvasNodeData,
+    config: CanvasNodeData & { cwd: string },
+    cwd: string,
+    baseTaskPrefix: string,
+    upstream: { contextBody: string; reworkProtocol: string; gitDelta: string; dataHash: string },
+    downstreamGuide: string,
+    upstreamChanged: boolean,
+    parents: UpstreamInput[],
+    signal: AbortSignal,
     chat?: { request: SendNodeChatRequest; history: NodeMessage[] },
-  ): Promise<string> {
+  ): Promise<{ fullOutput: string; handoffOutput: string }> {
     const council = config.kind === 'council' && config.members.length > 1;
     const members = chat?.request.targetMemberId
       ? config.members.filter(({ id }) => id === chat.request.targetMemberId)
       : council ? config.members : config.members.slice(0, 1);
     const cp = council && !chat?.request.targetMemberId ? config.councilCheckpoint : undefined;
-    const history = chat?.history.filter(({ content }) => content).map(({ senderLabel, content }) =>
-      `<message sender="${xml(senderLabel)}">\n${xml(content)}\n</message>`).join('\n');
-    const task = chat
-      ? [context, `User follow-up:\n${chat.request.message}`].filter(Boolean).join('\n\n')
-      : prompt;
-    const groupTask = chat ? [prompt, `User follow-up:\n${chat.request.message}`].filter(Boolean).join('\n\n') : task;
+    const cappedHistory = chat ? capThreadHistory(chat.history) : '';
+    const chatAttachBlock = chat ? buildAttachmentsPromptBlock(chat.request.attachments) : '';
+    const chatUserPayload = chat
+      ? [
+          chat.request.message.trim() || (chatAttachBlock ? 'Please inspect the attached file(s).' : ''),
+          chatAttachBlock,
+        ].filter(Boolean).join('\n\n')
+      : '';
+    const coldGroupBase = chat
+      ? [baseTaskPrefix, `User follow-up:\n${chatUserPayload}`].filter(Boolean).join('\n\n')
+      : baseTaskPrefix;
+    const turnAttachments: MessageAttachment[] = chat
+      ? [...(chat.request.attachments ?? [])]
+      : [...(config.promptAttachments ?? [])];
+    const injectedAttachments: MessageAttachment[] = [];
     const startRound = cp ? Math.max(1, cp.round) : 1;
     // In debate mode, both initial runs and @all follow-up messages honor councilRounds (e.g. 4R),
     // and checkpoint resumes continue through all remaining rounds. Relay follow-up chats stay 1 sequential pass.
@@ -1192,10 +1362,23 @@ export class DagEngine {
     }
 
     const transcript: string[] = cp ? [...cp.transcript] : [];
+    const memberLastSeenIndex: Record<string, number> = cp?.memberLastSeenIndex ? { ...cp.memberLastSeenIndex } : {};
+    const memberHashMap: Record<string, string> = { ...(node.memberInjectedContextHash ?? {}) };
+    // Backward compat: seed per-member map from legacy node.lastInjectedContextHash when absent
+    if (Object.keys(memberHashMap).length === 0 && node.lastInjectedContextHash) {
+      for (const m of config.members) {
+        if (m.sessionId) memberHashMap[m.id] = node.lastInjectedContextHash;
+      }
+    }
     let final: string[] = cp ? [...cp.roundFinal] : [];
+    let roundRawOutputs: string[] = cp?.roundRawOutputs ? [...cp.roundRawOutputs] : cp ? cp.roundFinal.map((f) => f.replace(/^## [^\n]+\n/, '')) : [];
     const showUpstreamAct = this.getSettings?.().showUpstreamActivity ?? true;
+    const anyMemberNeedsUpstream = Boolean(
+      upstream.contextBody &&
+        (!chat || members.some((m) => memberHashMap[m.id] !== upstream.dataHash)),
+    );
     const upstreamNote =
-      showUpstreamAct && parents.length > 0 && context
+      showUpstreamAct && parents.length > 0 && anyMemberNeedsUpstream
         ? {
             title: `Upstream context: ${parents.map((p) => `${p.title} (${p.lastOutput.length} chars)`).join(', ')}`,
             detail: parents
@@ -1205,11 +1388,20 @@ export class DagEngine {
           }
         : undefined;
 
-    const earlyConsensus = this.getSettings?.().debateEarlyConsensus ?? true;
+    const settings = this.getSettings?.();
+    const earlyConsensus = settings?.debateEarlyConsensus ?? true;
+    const consensusVote = Boolean(earlyConsensus && (settings?.debateConsensusVote ?? false));
+    const voteThreshold = settings?.debateVoteThreshold ?? 'unanimous';
+    const conciseDebate = settings?.conciseDebate ?? true;
+    let endedEarly = false;
+    let revisedHandoff: string | undefined;
 
     for (let round = startRound; round <= rounds; round += 1) {
       const isResumedRound = Boolean(cp) && round === startRound;
-      if (!isResumedRound) final = [];
+      if (!isResumedRound) {
+        final = [];
+        roundRawOutputs = [];
+      }
       let roundReviewers = isResumedRound && cp ? cp.roundReviewers : 0;
       let roundAgreements = isResumedRound && cp ? cp.roundAgreements : 0;
       const firstIndex = isResumedRound ? resumeMemberIdx : 0;
@@ -1224,45 +1416,138 @@ export class DagEngine {
             memberId: member.id,
             memberLabel: member.label,
             transcript: [...transcript],
+            memberLastSeenIndex: { ...memberLastSeenIndex },
             roundFinal: [...final],
+            roundRawOutputs: [...roundRawOutputs],
             roundReviewers,
             roundAgreements,
             wasChat: !isMultiRoundDebate,
           };
           this.store.save(canvas);
         }
-        let memberPrompt = task;
+
+        let warmPrompt = '';
+        let coldPrompt = '';
+        const memberUpstreamChanged = Boolean(
+          upstream.contextBody && upstream.dataHash && memberHashMap[member.id] !== upstream.dataHash,
+        );
+
         if (council) {
-          const lastSpeaker = round === rounds && index === members.length - 1;
+          const isTargetedChat = Boolean(chat?.request.targetMemberId);
+          const isFinalRoundLastSpeaker = !isTargetedChat && round === rounds && index === members.length - 1;
           const isDebateReviewer = config.councilMode !== 'relay' && isMultiRoundDebate && index > 0;
+          const isLastReviewerOnConsensus =
+            earlyConsensus &&
+            isDebateReviewer &&
+            round < rounds &&
+            index === members.length - 1 &&
+            roundAgreements === roundReviewers;
+          const isEarlyConverger = consensusVote && isLastReviewerOnConsensus;
           const instruction = config.councilMode === 'relay'
             ? 'Build on the previous handoff and pass a complete, actionable result to the next member.'
-            : round === 1 && index === 0 && !chat
-              ? 'Propose an initial solution and explain your reasoning.'
-              : index === 0 && round > 1
-                ? 'Synthesize the critiques from the previous round and refine the solution.'
-                : 'Review the previous contributions, critique weaknesses, and improve the solution.';
+            : isTargetedChat
+              ? 'Respond directly to the user follow-up.'
+              : round === 1 && index === 0 && !chat
+                ? 'Propose an initial solution and explain your reasoning.'
+                : index === 0 && round > 1
+                  ? 'Synthesize the critiques from the previous round and refine the solution.'
+                  : 'Review the previous contributions, critique weaknesses, and improve the solution.';
+          const conciseRule =
+            conciseDebate && isDebateReviewer && !isFinalRoundLastSpeaker && !isEarlyConverger
+              ? 'Be concise: state only concrete bugs, missing edge cases, or disagreements; skip repeating points you agree with.'
+              : '';
           const consensusRule =
             isDebateReviewer && earlyConsensus && round < rounds
-              ? 'If you fully agree with the current proposal and have no blocking objections, end your reply with [CONSENSUS].'
+              ? isEarlyConverger
+                ? roundReviewers > 0
+                  ? 'All prior reviewers signaled consensus. If you also concur, write a concise self-contained converged conclusion and end your reply with [CONSENSUS].'
+                  : 'If you concur with the proposal above, write a concise self-contained converged conclusion and end your reply with [CONSENSUS].'
+                : 'If you fully agree with the current proposal and have no blocking objections, end your reply with [CONSENSUS].'
               : '';
-          memberPrompt = [
-            groupTask,
-            `Council ${config.councilMode}, round ${round}/${rounds}. You are ${member.label}. ${instruction}`,
+          const closingRule = isFinalRoundLastSpeaker
+            ? 'Close with a self-contained synthesis and identify any remaining disagreements.'
+            : '';
+          // Give downstream delegation & rework protocols to EVERY round opener (holds agreed proposal on early consensus)
+          // plus final speaker and early-consensus last reviewer so round >= 2 early consensus never drops delegations/reworks.
+          const includeDownstream = Boolean(
+            downstreamGuide && (isFinalRoundLastSpeaker || isLastReviewerOnConsensus || index === 0),
+          );
+          const includeRework = Boolean(
+            !chat && upstream.reworkProtocol && (isFinalRoundLastSpeaker || isLastReviewerOnConsensus || index === 0),
+          );
+          const roundHeader = `Council ${config.councilMode}, round ${round}/${rounds}. You are ${member.label}. ${instruction}`;
+
+          const windowed = windowTranscript(transcript, round);
+          // Cold prompt keeps static coldGroupBase FIRST so automatic prefix KV caches stay stable
+          coldPrompt = [
+            coldGroupBase,
+            roundHeader,
+            conciseRule,
             consensusRule,
-            lastSpeaker ? 'Close with a self-contained synthesis and identify any remaining disagreements.' : '',
-            history ? `<thread_context>\n${history}\n</thread_context>` : '',
-            transcript.length ? `<council_discussion>\n${transcript.join('\n')}\n</council_discussion>` : '',
+            closingRule,
+            includeRework ? upstream.reworkProtocol : '',
+            includeDownstream ? downstreamGuide : '',
+            cappedHistory ? `<thread_context>\n${cappedHistory}\n</thread_context>` : '',
+            windowed ? `<council_discussion>\n${windowed}\n</council_discussion>` : '',
           ].filter(Boolean).join('\n\n');
-        } else if (chat && !member.sessionId) {
-          memberPrompt = [prompt, history ? `<thread_context>\n${history}\n</thread_context>` : '', `User follow-up:\n${chat.request.message}`]
-            .filter(Boolean).join('\n\n');
+
+          const prevSeen = memberLastSeenIndex[member.id];
+          const canSendWarm = Boolean(member.sessionId && (prevSeen !== undefined || Boolean(chat)));
+          if (canSendWarm) {
+            const deltaEntries = prevSeen !== undefined ? transcript.slice(prevSeen) : transcript;
+            const upstreamForWarm = memberUpstreamChanged ? upstream.contextBody : upstream.gitDelta;
+            warmPrompt = [
+              upstreamForWarm,
+              chat && round === startRound ? `User follow-up:\n${chatUserPayload}` : '',
+              deltaEntries.length ? `<council_discussion_delta>\n${deltaEntries.join('\n')}\n</council_discussion_delta>` : '',
+              roundHeader,
+              conciseRule,
+              consensusRule,
+              closingRule,
+              includeRework ? upstream.reworkProtocol : '',
+              includeDownstream ? downstreamGuide : '',
+            ].filter(Boolean).join('\n\n');
+          } else {
+            warmPrompt = coldPrompt;
+          }
+        } else {
+          // Single-agent node
+          if (chat) {
+            coldPrompt = [
+              baseTaskPrefix,
+              cappedHistory ? `<thread_context>\n${cappedHistory}\n</thread_context>` : '',
+              `User follow-up:\n${chatUserPayload}`,
+            ].filter(Boolean).join('\n\n');
+            if (member.sessionId) {
+              const upstreamForWarm = memberUpstreamChanged ? upstream.contextBody : upstream.gitDelta;
+              warmPrompt = [upstreamForWarm, `User follow-up:\n${chatUserPayload}`].filter(Boolean).join('\n\n');
+            } else {
+              warmPrompt = coldPrompt;
+            }
+          } else {
+            coldPrompt = [baseTaskPrefix, upstream.reworkProtocol, downstreamGuide].filter(Boolean).join('\n\n');
+            warmPrompt = coldPrompt;
+          }
         }
-        const content = await this.speak(
-          canvas, node, config, member, cwd, memberPrompt, signal,
+
+        const isWarmSubsequentCouncilRound =
+          council && round > startRound && Boolean(member.sessionId && memberLastSeenIndex[member.id] !== undefined);
+        const speakerAttachments = isWarmSubsequentCouncilRound
+          ? injectedAttachments
+          : [...turnAttachments, ...injectedAttachments];
+
+        const spoken = await this.speak(
+          canvas, node, config, member, cwd, warmPrompt, coldPrompt, signal,
           council ? round : undefined,
           round === startRound && index === firstIndex ? upstreamNote : undefined,
+          speakerAttachments.length ? { attachments: speakerAttachments } : undefined,
         );
+        // Record per-member upstream hash right after this member succeeded (so round 2+ warm turns & @member chats stay accurate)
+        if (upstream.dataHash) {
+          memberHashMap[member.id] = upstream.dataHash;
+          node.memberInjectedContextHash = { ...memberHashMap };
+        }
+        const content = spoken.content;
         const hasConsensus = /\[CONSENSUS\]/i.test(content);
         const cleanContent = content.replace(/\s*\[CONSENSUS\]\s*/gi, '').trim();
         if (hasConsensus) {
@@ -1279,6 +1564,13 @@ export class DagEngine {
           if (hasConsensus) roundAgreements += 1;
         }
         transcript.push(`<message sender="${xml(member.label)}" round="${round}">\n${xml(cleanContent)}\n</message>`);
+        // Record cursor AFTER pushing this member's own message so next warm turn sends only newer peers/user messages
+        if (member.sessionId) {
+          memberLastSeenIndex[member.id] = transcript.length;
+        } else {
+          delete memberLastSeenIndex[member.id];
+        }
+        roundRawOutputs.push(cleanContent);
         final.push(council && members.length > 1 ? `## ${member.label}\n${cleanContent}` : cleanContent);
 
         // If user queued @all follow-up message(s) mid-council, inject them cleanly right before the next speaker
@@ -1292,9 +1584,18 @@ export class DagEngine {
               role: 'user',
               senderLabel: 'You',
               content: nextQueued.message,
+              ...(nextQueued.attachments?.length ? { attachments: nextQueued.attachments } : {}),
               createdAt: now(),
             });
-            transcript.push(`<message sender="User (Queued Follow-up)" round="${round}">\n${xml(nextQueued.message)}\n</message>`);
+            const qAttachBlock = buildAttachmentsPromptBlock(nextQueued.attachments);
+            const qXmlBody = [
+              nextQueued.message.trim() ? xml(nextQueued.message.trim()) : '',
+              qAttachBlock,
+            ].filter(Boolean).join('\n\n');
+            if (nextQueued.attachments?.length) {
+              injectedAttachments.push(...nextQueued.attachments);
+            }
+            transcript.push(`<message sender="User (Queued Follow-up)" round="${round}">\n${qXmlBody}\n</message>`);
             roundAgreements = 0;
             injected = true;
           }
@@ -1302,22 +1603,153 @@ export class DagEngine {
           if (injected) this.publish(canvas);
         }
       }
-      if (council && config.councilMode !== 'relay' && isMultiRoundDebate && earlyConsensus && roundReviewers > 0 && roundAgreements === roundReviewers) {
+
+      const hitEarlyConsensus =
+        council &&
+        config.councilMode !== 'relay' &&
+        isMultiRoundDebate &&
+        earlyConsensus &&
+        round < rounds &&
+        roundReviewers > 0 &&
+        roundAgreements === roundReviewers;
+
+      if (hitEarlyConsensus) {
+        endedEarly = true;
+        // Opt-in early-consensus ratification vote ONLY on early [CONSENSUS]
+        if (consensusVote && members.length >= 2) {
+          const converger = members[members.length - 1];
+          const voters = members.slice(0, -1);
+          const convergedText = roundRawOutputs.at(-1) || roundRawOutputs[0] || '';
+          const proposalBlock = `<converged_proposal author="${xml(converger.label)}">\n${xml(truncateHeadTail(convergedText, 6_000))}\n</converged_proposal>`;
+          const voteRule = [
+            'Early consensus ratification vote (read-only).',
+            `Review ${converger.label}'s converged proposal above. Reply with ONLY:`,
+            '- [APPROVE] (if you concur and see no blocking flaws), OR',
+            '- [REJECT] followed by 1–2 concise sentences stating the exact blocking issue.',
+            'Do not rewrite the whole solution.',
+          ].join('\n');
+
+          // Use Promise.allSettled so a single voter error (e.g. ACP agent without Plan mode) abstains gracefully
+          // instead of aborting an already-converged consensus run.
+          const settledVotes = await Promise.allSettled(
+            voters.map(async (voter) => {
+              const vWarm = `${proposalBlock}\n\n${voteRule}`;
+              const vCold = [coldGroupBase, proposalBlock, voteRule].filter(Boolean).join('\n\n');
+              const res = await this.speak(
+                canvas, node, config, voter, cwd,
+                voter.sessionId ? vWarm : vCold,
+                vCold,
+                signal,
+                round,
+                undefined,
+                { permissionModeOverride: 'plan', isVote: true },
+              );
+              const parsed = parseVoteVerdict(res.content);
+              // Clean ballot text and tag the stored message with vote verdict
+              const msg = node.messages.find((m) => m.id === res.messageId);
+              if (msg) {
+                msg.content = parsed.clean;
+                msg.vote = parsed.vote;
+                this.store.save(canvas);
+                this.emitMessage(canvas, node, msg);
+              }
+              return { voter, ...parsed };
+            }),
+          );
+          signal.throwIfAborted();
+
+          const voteResults: Array<{ voter: AgentMember; vote: 'approve' | 'reject'; clean: string; reason: string }> = [];
+          for (let i = 0; i < settledVotes.length; i += 1) {
+            const entry = settledVotes[i];
+            if (entry.status === 'fulfilled') {
+              voteResults.push(entry.value);
+            } else {
+              const failedVoter = voters[i];
+              // Prune empty assistant stub left behind by the failed voter and note abstention cleanly
+              const stubIdx = node.messages.findIndex(
+                (m) => m.role === 'assistant' && m.memberId === failedVoter.id && !m.content.trim() && !m.streaming,
+              );
+              if (stubIdx >= 0) node.messages.splice(stubIdx, 1);
+              this.addMessage(canvas, node, {
+                id: randomUUID(),
+                role: 'system',
+                senderLabel: 'System',
+                content: `${failedVoter.label} abstained from ratification vote (${errorMessage(entry.reason)}).`,
+                createdAt: now(),
+              });
+            }
+          }
+
+          const approvals = voteResults.filter((v) => v.vote === 'approve');
+          const rejections = voteResults.filter((v) => v.vote === 'reject');
+          const votePassed =
+            voteResults.length === 0
+              ? true
+              : voteThreshold === 'majority'
+              ? approvals.length > voteResults.length / 2
+              : rejections.length === 0;
+          if (!votePassed) {
+            const objectionsXml = rejections
+              .map((r) => `<objection from="${xml(r.voter.label)}">${xml(r.reason)}</objection>`)
+              .join('\n');
+            const reviseInstr = [
+              `Your converged proposal did not pass the ${voteThreshold === 'majority' ? 'majority' : 'unanimous'} ratification vote (${approvals.length}/${voteResults.length} approved). Objections:`,
+              objectionsXml,
+              'Perform ONE final self-revision addressing every blocking objection cleanly. Output the final self-contained converged solution. This revision will be accepted directly without a second vote.',
+              !chat && upstream.reworkProtocol ? upstream.reworkProtocol : '',
+              downstreamGuide,
+            ].filter(Boolean).join('\n\n');
+            const revWarm = reviseInstr;
+            const revCold = [coldGroupBase, proposalBlock, reviseInstr].filter(Boolean).join('\n\n');
+            const revised = await this.speak(
+              canvas, node, config, converger, cwd,
+              converger.sessionId ? revWarm : revCold,
+              revCold,
+              signal,
+              round,
+            );
+            const cleanRevised = revised.content.replace(/\s*\[CONSENSUS\]\s*/gi, '').trim();
+            revisedHandoff = cleanRevised;
+            final.push(`## ${converger.label} (Final Revision)\n${cleanRevised}`);
+          }
+        }
         break;
       }
     }
+
     if (council && !chat?.request.targetMemberId) {
       node.councilCheckpoint = undefined;
     }
-    return final.join('\n\n').trim();
+
+    const fullOutput = final.join('\n\n').trim();
+    let handoffOutput = fullOutput;
+    if (revisedHandoff) {
+      handoffOutput = revisedHandoff;
+    } else if (council && members.length > 1 && roundRawOutputs.length > 0) {
+      if (endedEarly && !consensusVote) {
+        // Without a converged synthesis vote, round opener holds the agreed proposal; keep concise reviewer addenda
+        const opener = roundRawOutputs[0] ?? '';
+        const addenda = roundRawOutputs
+          .slice(1)
+          .filter((r) => r.trim().length > 0)
+          .map((r, i) => `### ${members[i + 1]?.label ?? 'Reviewer'}\n${truncateHeadTail(r, 1_000)}`);
+        handoffOutput = [opener, ...addenda].filter(Boolean).join('\n\n').trim();
+      } else {
+        // Full debate run, relay mode, or ratified early convergence: final speaker wrote the self-contained handoff
+        handoffOutput = roundRawOutputs.at(-1) || fullOutput;
+      }
+    }
+
+    return { fullOutput, handoffOutput };
   }
 
   private async speak(
     canvas: CanvasDocument, node: CanvasNodeData, config: CanvasNodeData & { cwd: string },
-    member: AgentMember, cwd: string, prompt: string,
+    member: AgentMember, cwd: string, prompt: string, coldPrompt: string,
     signal: AbortSignal, round?: number,
     upstreamNote?: { title: string; detail: string },
-  ): Promise<string> {
+    opts?: { permissionModeOverride?: PermissionMode; isVote?: boolean; attachments?: MessageAttachment[] },
+  ): Promise<{ content: string; resumed: boolean; messageId: string }> {
     signal.throwIfAborted();
     const ts = now();
     const initialActivities = upstreamNote
@@ -1341,9 +1773,21 @@ export class DagEngine {
     let streaming = true;
     let failed = false;
     try {
+      const sentSessionId = member.sessionId;
+      const allAttachmentDirs = [
+        ...new Set([
+          ...(node.promptAttachments ?? []).map((a) => dirname(a.path)),
+          ...node.messages.flatMap((m) => (m.attachments ?? []).map((a) => dirname(a.path))),
+          ...(opts?.attachments ?? []).map((a) => dirname(a.path)),
+        ]),
+      ];
       const result = await this.driver.run({
         member: { ...member }, sessionOwner: { canvasId: canvas.id, nodeId: node.id },
-        cwd, prompt, permissionMode: config.permissionMode ?? 'workspace', signal,
+        cwd, prompt, coldPrompt,
+        ...(opts?.attachments?.length ? { attachments: opts.attachments } : {}),
+        ...(allAttachmentDirs.length ? { attachmentDirs: allAttachmentDirs } : {}),
+        permissionMode: opts?.permissionModeOverride ?? config.permissionMode ?? 'workspace',
+        signal,
         onDelta: (delta) => {
           if (signal.aborted || !streaming || !delta) return;
           message.content += delta;
@@ -1371,14 +1815,21 @@ export class DagEngine {
         },
       });
       signal.throwIfAborted();
-      member.sessionId = result.sessionId ?? member.sessionId;
+      if (result.usage) {
+        message.usage = result.usage;
+        node.usage = addUsage(node.usage, result.usage);
+      }
+      // Only keep sessionId when the driver actually returned one (stateless providers like amp / non-loadSession ACP return undefined)
+      const nextSessionId = result.sessionId !== undefined ? result.sessionId : (result.resumed ? sentSessionId : undefined);
+      member.sessionId = nextSessionId;
       const current = node.members.find(({ id, provider, model }) =>
         id === member.id && provider === member.provider && model === member.model);
       if (current && this.baseDirectory(canvas, node) === config.cwd && node.useWorktree === config.useWorktree
         && (node.permissionMode ?? 'workspace') === (config.permissionMode ?? 'workspace')) {
-        current.sessionId = member.sessionId;
+        current.sessionId = nextSessionId;
       }
-      return (result.output ?? message.content).trim();
+      const resumed = result.resumed ?? Boolean(sentSessionId && nextSessionId && nextSessionId === sentSessionId);
+      return { content: (result.output ?? message.content).trim(), resumed, messageId: message.id };
     } catch (error) {
       failed = true;
       throw error;

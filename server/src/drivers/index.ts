@@ -881,12 +881,24 @@ export function providerCommand({
   cwd,
   prompt,
   permissionMode = 'workspace',
-}: Pick<AgentRunRequest, 'member' | 'cwd' | 'prompt' | 'permissionMode'>): {
+  attachments,
+  attachmentDirs: extraAttachmentDirs,
+}: Pick<AgentRunRequest, 'member' | 'cwd' | 'prompt' | 'permissionMode' | 'attachments' | 'attachmentDirs'>): {
   args: string[];
   stdin?: string;
 } {
   const { provider, model, effort, sessionId } = member;
   const modelArgs = model ? ['--model', model] : [];
+  // Filter to files still present on disk so a deleted attachment never crashes a CLI invocation
+  const existingAttachments = (attachments ?? []).filter((a) => existsSync(a.path));
+  const imageAttachmentPaths = existingAttachments.filter((a) => a.kind === 'image').map((a) => a.path);
+  const nonTextAttachmentPaths = existingAttachments.filter((a) => a.kind !== 'text').map((a) => a.path);
+  const attachmentDirs = [
+    ...new Set([
+      ...existingAttachments.map((a) => dirname(a.path)),
+      ...(extraAttachmentDirs ?? []).filter((d) => existsSync(d)),
+    ]),
+  ];
   switch (provider) {
     case 'antigravity': {
       return {
@@ -902,9 +914,10 @@ export function providerCommand({
           : permissionMode === 'full'
           ? 'bypassPermissions'
           : 'auto';
+      const addDirArgs = attachmentDirs.flatMap((dir) => ['--add-dir', dir]);
       return {
         args: ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
-          '--permission-mode', permMode, ...modelArgs, ...effortArgs,
+          '--permission-mode', permMode, ...modelArgs, ...effortArgs, ...addDirArgs,
           ...(sessionId ? ['--resume', sessionId] : [])],
         stdin: prompt,
       };
@@ -912,6 +925,7 @@ export function providerCommand({
     case 'codex': {
       const safeEffort = effort && /^[A-Za-z0-9_-]{1,40}$/.test(effort) ? effort : undefined;
       const effortArgs = safeEffort ? ['-c', `model_reasoning_effort="${safeEffort}"`] : [];
+      const imageArgs = imageAttachmentPaths.flatMap((imgPath) => ['-i', imgPath]);
       const permArgs =
         permissionMode === 'full'
           ? ['--dangerously-bypass-approvals-and-sandbox']
@@ -924,13 +938,15 @@ export function providerCommand({
           : ['--sandbox', 'workspace-write'];
       return {
         args: ['exec', ...(sessionId ? ['resume'] : ['-C', cwd]), '--json', '--skip-git-repo-check',
-          ...permArgs, ...modelArgs, ...effortArgs, '--', ...(sessionId ? [sessionId] : []), '-'],
+          ...permArgs, ...modelArgs, ...effortArgs, ...imageArgs, '--', ...(sessionId ? [sessionId] : []), '-'],
         stdin: prompt,
       };
     }
     case 'opencode': {
       const effectiveModel = model && effort && !model.includes('#') ? `${model}#${effort}` : model;
       const ocModelArgs = effectiveModel ? ['--model', effectiveModel] : [];
+      // Text attachments are already inlined in <attached_files>; pass only images/binaries via --file to avoid double-billing
+      const fileArgs = nonTextAttachmentPaths.flatMap((p) => ['--file', p]);
       const permArgs =
         permissionMode === 'plan'
           ? ['--agent', 'plan']
@@ -944,6 +960,7 @@ export function providerCommand({
         'json',
         ...permArgs,
         ...ocModelArgs,
+        ...fileArgs,
         ...(sessionId ? ['--session', sessionId] : []),
       ];
       // Longer graph handoffs can exceed the Windows command-line limit.
@@ -971,6 +988,7 @@ export function providerCommand({
           : permissionMode === 'full'
           ? ['--yolo']
           : ['--approval-mode', 'auto_edit'];
+      const includeDirArgs = attachmentDirs.slice(0, 5).flatMap((dir) => ['--include-directories', dir]);
       return {
         args: [
           '-p',
@@ -978,6 +996,7 @@ export function providerCommand({
           '--output-format',
           'stream-json',
           ...permArgs,
+          ...includeDirArgs,
           ...(model ? ['-m', model] : []),
           ...(sessionId ? ['--resume', sessionId] : []),
         ],
@@ -991,11 +1010,13 @@ export function providerCommand({
           : permissionMode === 'full'
           ? ['--yolo']
           : ['--approval-mode', 'auto-edit'];
+      const includeDirArgs = attachmentDirs.slice(0, 5).flatMap((dir) => ['--include-directories', dir]);
       return {
         args: [
           '--output-format',
           'stream-json',
           ...permArgs,
+          ...includeDirArgs,
           ...(model ? ['-m', model] : []),
           ...(sessionId ? ['--resume', sessionId] : []),
         ],
@@ -1083,35 +1104,25 @@ function findNewCodexGeneratedImages(sessionId: string | undefined, sinceMs: num
   return found.sort((a, b) => a.mtime - b.mtime).map((x) => x.path);
 }
 
+export type ProviderResumeMode = 'cli' | 'acp-load' | 'memory' | 'none';
+
+export function getProviderResumeMode(id: ProviderId): ProviderResumeMode {
+  if (id === 'amp') return 'none';
+  const spec = catalog.find((item) => item.id === id);
+  if (!spec) return 'none';
+  if (spec.protocol === 'acp') return 'acp-load';
+  if (spec.protocol === 'api') return 'memory';
+  return 'cli';
+}
+
 export class CliAgentDriver implements AgentDriver {
-  async run(request: AgentRunRequest): Promise<AgentRunResult> {
+  private async runCliOnce(
+    provider: ProviderSpec,
+    binary: string,
+    request: AgentRunRequest,
+    onEmitted: () => void,
+  ): Promise<AgentRunResult> {
     const { member, cwd, signal, onDelta, onActivity } = request;
-    signal.throwIfAborted();
-    const provider = catalog.find((item) => item.id === member.provider);
-    if (!provider) throw new Error(`Unknown provider: ${member.provider}.`);
-
-    if (provider.protocol === 'api') {
-      return runDeepSeekTurn(request);
-    }
-
-    const binary = findProviderBinary(provider);
-    if (!binary) throw new Error(`The ${member.provider} CLI is not installed or not on PATH.`);
-
-    if (provider.protocol === 'acp') {
-      if (member.provider === 'antigravity') {
-        const resolved = member.model ? resolveAntigravityModelId(member.model, member.effort) : { model: '' };
-        const acpArgs = [
-          ...(provider.acpArgs ?? ['acp']),
-          ...(request.permissionMode === 'full' ? ['--dangerously-skip-permissions'] : []),
-        ];
-        return runAcpTurn(binary, acpArgs, {
-          ...request,
-          member: { ...member, model: resolved.model || member.model },
-        });
-      }
-      return runAcpTurn(binary, provider.acpArgs ?? ['acp'], request);
-    }
-
     const runStartMs = Date.now();
     const { args, stdin } = providerCommand(request);
     const child = spawnProvider(binary, args, cwd, member.provider);
@@ -1120,10 +1131,16 @@ export class CliAgentDriver implements AgentDriver {
     const output = new AgentOutput(
       member.provider,
       (delta) => {
-        if (!signal.aborted) onDelta(delta);
+        if (!signal.aborted) {
+          onEmitted();
+          onDelta(delta);
+        }
       },
       (activity) => {
-        if (!signal.aborted) onActivity?.(activity);
+        if (!signal.aborted) {
+          onEmitted();
+          onActivity?.(activity);
+        }
       },
     );
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity });
@@ -1212,10 +1229,96 @@ export class CliAgentDriver implements AgentDriver {
           finalOutput = (finalOutput ?? '') + mdImg;
         }
       }
-      return { sessionId: output.sessionId, output: finalOutput };
+      const resumed = Boolean(member.sessionId && (!output.sessionId || output.sessionId === member.sessionId));
+      return {
+        sessionId: output.sessionId,
+        output: finalOutput,
+        resumed,
+        ...(output.usage ? { usage: output.usage } : {}),
+      };
     } finally {
       signal.removeEventListener('abort', abort);
       lines.close();
+    }
+  }
+
+  async run(request: AgentRunRequest): Promise<AgentRunResult> {
+    const { member, signal } = request;
+    signal.throwIfAborted();
+    const provider = catalog.find((item) => item.id === member.provider);
+    if (!provider) throw new Error(`Unknown provider: ${member.provider}.`);
+
+    if (provider.protocol === 'api') {
+      return runDeepSeekTurn(request);
+    }
+
+    const binary = findProviderBinary(provider);
+    if (!binary) throw new Error(`The ${member.provider} CLI is not installed or not on PATH.`);
+
+    if (provider.protocol === 'acp') {
+      if (member.provider === 'antigravity') {
+        const resolved = member.model ? resolveAntigravityModelId(member.model, member.effort) : { model: '' };
+        const acpArgs = [
+          ...(provider.acpArgs ?? ['acp']),
+          ...(request.permissionMode === 'full' ? ['--dangerously-skip-permissions'] : []),
+        ];
+        return runAcpTurn(binary, acpArgs, {
+          ...request,
+          member: { ...member, model: resolved.model || member.model },
+        });
+      }
+      return runAcpTurn(binary, provider.acpArgs ?? ['acp'], request);
+    }
+
+    const resumeMode = getProviderResumeMode(member.provider);
+    if (resumeMode === 'none') {
+      const res = await this.runCliOnce(
+        provider,
+        binary,
+        {
+          ...request,
+          member: { ...member, sessionId: undefined },
+          prompt: request.coldPrompt ?? request.prompt,
+        },
+        () => {},
+      );
+      return { ...res, sessionId: undefined, resumed: false };
+    }
+
+    let emittedAny = false;
+    try {
+      return await this.runCliOnce(provider, binary, request, () => {
+        emittedAny = true;
+      });
+    } catch (err) {
+      // Stale CLI session ID: retry once cleanly without --resume ONLY when the error looks like a stale/missing session
+      // and no text or tool activity was emitted yet (avoid duplicating edits or retrying rate limits / auth errors).
+      const errText = err instanceof Error ? err.message : String(err);
+      const looksLikeStaleSession =
+        /(?:session|conversation|thread|resume).*(?:not\s+found|invalid|expired|unknown|missing|does\s+not\s+exist|cannot\s+resume|no\s+such|unrecognized)|(?:not\s+found|invalid|unknown|no\s+such).*(?:session|conversation|thread)/i.test(
+          errText,
+        );
+      if (
+        member.sessionId &&
+        !emittedAny &&
+        !signal.aborted &&
+        request.coldPrompt &&
+        looksLikeStaleSession &&
+        !(err instanceof ProcessTerminationError)
+      ) {
+        const retryRes = await this.runCliOnce(
+          provider,
+          binary,
+          {
+            ...request,
+            member: { ...member, sessionId: undefined },
+            prompt: request.coldPrompt,
+          },
+          () => {},
+        );
+        return { ...retryRes, resumed: false };
+      }
+      throw err;
     }
   }
 }

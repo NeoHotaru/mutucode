@@ -81,12 +81,19 @@ export async function removeWorktree(nodeId: string, worktree: Worktree, force =
   await execGit(root, ['worktree', 'remove', ...(force ? ['--force'] : []), path]);
 }
 
+const MAX_GIT_STATUS_LINES = 40;
+
 export async function gitStatus(cwd: string, hasManagedWorktree: boolean): Promise<string | undefined> {
   try {
     const output = (await execGit(cwd, ['status', '--short'])).trimEnd();
-    if (!hasManagedWorktree) return output || '(clean)';
-    const worktreeOutput = output.split(/\r?\n/).filter((line) => line.trim() !== `?? ${directoryName}/`).join('\n');
-    return worktreeOutput || '(clean)';
+    const lines = output
+      ? output
+          .split(/\r?\n/)
+          .filter((line) => !hasManagedWorktree || line.trim() !== `?? ${directoryName}/`)
+      : [];
+    if (lines.length === 0) return '(clean)';
+    if (lines.length <= MAX_GIT_STATUS_LINES) return lines.join('\n');
+    return `${lines.slice(0, MAX_GIT_STATUS_LINES).join('\n')}\n... (+${lines.length - MAX_GIT_STATUS_LINES} more files)`;
   } catch {
     return undefined;
   }

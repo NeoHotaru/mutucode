@@ -8,7 +8,7 @@ import { ALL_PROVIDER_IDS, type ToolActivity } from '../../shared/types';
 import { runAcpTurn } from '../../server/src/drivers/acp';
 import { probeOpenAiModels, runDeepSeekTurn } from '../../server/src/drivers/deepseek';
 import { formatDiagnosticMarkdown, getProviderDiagnostic, scrubSecrets } from '../../server/src/drivers/diagnostics';
-import { getProviderCatalog, providerCommand } from '../../server/src/drivers/index';
+import { getProviderCatalog, getProviderResumeMode, providerCommand } from '../../server/src/drivers/index';
 import { AgentOutput } from '../../server/src/drivers/output';
 import { getProviderApiConfig, setProviderApiConfig } from '../../server/src/drivers/secrets';
 import { childEnvironment, spawnProvider } from '../../server/src/drivers/process';
@@ -529,5 +529,299 @@ rl.on('line', async (line) => {
     const md = formatDiagnosticMarkdown(dsDiag!);
     expect(md).toContain('### MutuCode Provider Diagnostic Report');
     expect(md).toContain('`deepseek`');
+  });
+
+  it('extracts real token & cache telemetry without fabricating zeros when absent', () => {
+    const claude = new AgentOutput('claude', () => {});
+    claude.line(JSON.stringify({
+      type: 'result',
+      result: 'Done',
+      total_cost_usd: 0.0123,
+      usage: {
+        input_tokens: 200,
+        cache_read_input_tokens: 1800,
+        cache_creation_input_tokens: 500,
+        output_tokens: 150,
+      },
+    }));
+    expect(claude.usage).toEqual({
+      inputTokens: 2500,
+      cachedInputTokens: 1800,
+      outputTokens: 150,
+      costUsd: 0.0123,
+    });
+
+    const codex = new AgentOutput('codex', () => {});
+    codex.line(JSON.stringify({
+      type: 'turn.completed',
+      usage: { input_tokens: 900, cached_input_tokens: 700, output_tokens: 80 },
+    }));
+    expect(codex.usage).toEqual({
+      inputTokens: 900,
+      cachedInputTokens: 700,
+      outputTokens: 80,
+    });
+
+    const opencode = new AgentOutput('opencode', () => {});
+    opencode.line(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 300, output: 40, cache: { read: 200, write: 50 } }, cost: 0.002 } }));
+    opencode.line(JSON.stringify({ type: 'step_finish', part: { tokens: { input: 100, output: 20, cache: { read: 80 } }, cost: 0.001 } }));
+    expect(opencode.usage?.inputTokens).toBe(400);
+    expect(opencode.usage?.outputTokens).toBe(60);
+    expect(opencode.usage?.cachedInputTokens).toBe(280);
+    expect(opencode.usage?.costUsd).toBeCloseTo(0.003, 6);
+
+    // Absent usage remains undefined (never fabricated as 0)
+    const empty = new AgentOutput('gemini', () => {});
+    empty.line(JSON.stringify({ type: 'message', role: 'assistant', content: 'Hi', delta: true }));
+    expect(empty.usage).toBeUndefined();
+
+    // Provider resume modes accurately flag stateless amp vs stateful providers
+    expect(getProviderResumeMode('amp')).toBe('none');
+    expect(getProviderResumeMode('claude')).toBe('cli');
+    expect(getProviderResumeMode('codex')).toBe('cli');
+    expect(getProviderResumeMode('deepseek')).toBe('memory');
+    expect(getProviderResumeMode('kiro')).toBe('acp-load');
+  });
+
+  it('gates ACP session/load history replay and falls back to coldPrompt when loadSession is unavailable', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-acp-gate-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const fakeAcp = join(dir, 'acp-replay.mjs');
+    await writeFile(fakeAcp, `
+      import readline from 'node:readline';
+      const mode = process.argv[2] || 'load-replay';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: mode === 'load-replay' },
+          } });
+        } else if (msg.method === 'session/load') {
+          // Replay old transcript BEFORE session/prompt begins — must NOT leak to output
+          send({ jsonrpc: '2.0', method: 'session/update', params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'STALE_REPLAY_LEAK ' } },
+          } });
+          send({ jsonrpc: '2.0', id: msg.id, result: {} });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-new-1' } });
+        } else if (msg.method === 'session/prompt') {
+          const text = msg.params.prompt[0]?.text || '';
+          send({ jsonrpc: '2.0', method: 'session/update', params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'LIVE:' + text } },
+          } });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `, 'utf8');
+
+    // 1. loadSession succeeds: replayed chunks dropped, warm prompt used, resumed=true, usage undefined
+    let streamed1 = '';
+    const r1 = await runAcpTurn(process.execPath, [fakeAcp, 'load-replay'], {
+      member: { id: 'a1', provider: 'kiro', model: 'default', label: 'Kiro', sessionId: 'acp-existing' },
+      cwd: dir,
+      prompt: 'WARM_DELTA',
+      coldPrompt: 'COLD_FULL',
+      permissionMode: 'workspace',
+      signal: new AbortController().signal,
+      onDelta: (d) => { streamed1 += d; },
+    });
+    expect(streamed1).toBe('LIVE:WARM_DELTA');
+    expect(streamed1).not.toContain('STALE_REPLAY_LEAK');
+    expect(r1.resumed).toBe(true);
+    expect(r1.sessionId).toBe('acp-existing');
+    expect(r1.usage).toBeUndefined();
+
+    // 2. loadSession unsupported: falls back to coldPrompt, resumed=false, does not store bogus sessionId
+    let streamed2 = '';
+    const r2 = await runAcpTurn(process.execPath, [fakeAcp, 'no-load'], {
+      member: { id: 'a2', provider: 'kiro', model: 'default', label: 'Kiro', sessionId: 'acp-stale' },
+      cwd: dir,
+      prompt: 'WARM_DELTA',
+      coldPrompt: 'COLD_FULL',
+      permissionMode: 'workspace',
+      signal: new AbortController().signal,
+      onDelta: (d) => { streamed2 += d; },
+    });
+    expect(streamed2).toBe('LIVE:COLD_FULL');
+    expect(r2.resumed).toBe(false);
+    expect(r2.sessionId).toBeUndefined();
+  });
+
+  it('tracks DeepSeek KV-cache usage, supports read_file line ranges, and preserves system prompt across turns', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-ds-cache-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    await writeFile(join(dir, 'lines.txt'), ['L1', 'L2', 'L3', 'L4', 'L5'].join('\n'), 'utf8');
+
+    const bodies: Array<Record<string, unknown>> = [];
+    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+      let raw = '';
+      req.on('data', (chunk) => { raw += chunk; });
+      req.on('end', () => {
+        const body = JSON.parse(raw) as Record<string, unknown>;
+        bodies.push(body);
+        const msgs = body.messages as Array<Record<string, unknown>>;
+        const hasTool = msgs.some((m) => m.role === 'tool');
+        res.writeHead(200, { 'Content-Type': 'text/event-stream' });
+        if (bodies.length === 1 && !hasTool) {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { reasoning_content: 'thinking...', tool_calls: [{ index: 0, id: 'c1', function: { name: 'read_file', arguments: '{"path":"lines.txt","start_line":2,"end_line":4}' } }] } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 30, prompt_cache_hit_tokens: 400, prompt_cache_miss_tokens: 100 } })}\n\n`);
+        } else {
+          res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: 'Read complete.' } }] })}\n\n`);
+          res.write(`data: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 600, completion_tokens: 20, prompt_cache_hit_tokens: 500, prompt_cache_miss_tokens: 100 } })}\n\n`);
+        }
+        res.write('data: [DONE]\n\n');
+        res.end();
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    cleanups.push(() => new Promise<void>((resolve) => server.close(() => resolve())));
+    const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+    const t1 = await runDeepSeekTurn({
+      member: { id: 'ds-cache', provider: 'deepseek', model: 'deepseek-chat', label: 'DeepSeek' },
+      cwd: dir,
+      prompt: 'Read lines 2-4',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    }, { apiKey: 'test-key', baseUrl });
+
+    expect(bodies[0].stream_options).toEqual({ include_usage: true });
+    const toolResult = (bodies[1].messages as Array<Record<string, unknown>>).find((m) => m.role === 'tool');
+    expect(String(toolResult?.content)).toContain('Lines 2-4 of 5:');
+    expect(String(toolResult?.content)).toContain('2: L2\n3: L3\n4: L4');
+    expect(t1.usage).toEqual({
+      inputTokens: 1100,
+      cachedInputTokens: 900,
+      outputTokens: 50,
+    });
+
+    // Second turn resumes same session: system prompt stays pinned, reasoning_content stripped
+    const t2 = await runDeepSeekTurn({
+      member: { id: 'ds-cache', provider: 'deepseek', model: 'deepseek-chat', label: 'DeepSeek', sessionId: t1.sessionId },
+      cwd: dir,
+      prompt: 'Follow-up warm delta',
+      coldPrompt: 'Should not use cold',
+      permissionMode: 'plan',
+      signal: new AbortController().signal,
+      onDelta: () => {},
+    }, { apiKey: 'test-key', baseUrl });
+
+    expect(t2.resumed).toBe(true);
+    const turn2Msgs = bodies[2].messages as Array<Record<string, unknown>>;
+    expect(turn2Msgs[0].role).toBe('system');
+    expect(turn2Msgs.some((m) => 'reasoning_content' in m)).toBe(false);
+    expect(turn2Msgs[turn2Msgs.length - 1].content).toBe('Follow-up warm delta');
+  });
+
+  it('wires native attachment flags for Codex/Claude/OpenCode and native ACP image blocks', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'nm-att-drv-'));
+    cleanups.push(() => rm(dir, { recursive: true, force: true }));
+    const imgPath = join(dir, 'ui.png');
+    const txtPath = join(dir, 'notes.md');
+    await writeFile(imgPath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+    await writeFile(txtPath, '# Spec\nHello', 'utf8');
+
+    const attachments = [
+      { id: 'img1', name: 'ui.png', mimeType: 'image/png', size: 4, kind: 'image' as const, path: imgPath },
+      { id: 'txt1', name: 'notes.md', mimeType: 'text/markdown', size: 12, kind: 'text' as const, path: txtPath },
+    ];
+
+    const codexInit = providerCommand({
+      member: { id: 'c1', provider: 'codex', model: 'gpt-5', label: 'Codex' },
+      cwd: dir, prompt: 'Check UI', attachments,
+    });
+    expect(codexInit.args).toContain('-i');
+    expect(codexInit.args).toContain(imgPath);
+    expect(codexInit.args).not.toContain(txtPath);
+
+    const codexResume = providerCommand({
+      member: { id: 'c1', provider: 'codex', model: 'gpt-5', label: 'Codex', sessionId: 'sess-1' },
+      cwd: dir, prompt: 'Check again', attachments,
+    });
+    expect(codexResume.args).toContain('resume');
+    expect(codexResume.args).toContain('-i');
+    expect(codexResume.args).toContain(imgPath);
+
+    const claudeCmd = providerCommand({
+      member: { id: 'cl1', provider: 'claude', model: 'sonnet', label: 'Claude' },
+      cwd: dir, prompt: 'Check UI', attachments,
+    });
+    expect(claudeCmd.args).toContain('--add-dir');
+    expect(claudeCmd.args).toContain(dir);
+
+    const ocCmd = providerCommand({
+      member: { id: 'oc1', provider: 'opencode', model: 'default', label: 'OpenCode' },
+      cwd: dir, prompt: 'Check UI', attachments,
+    });
+    // Text attachments are already inlined; OpenCode --file passes only non-text attachments to avoid double-billing
+    expect(ocCmd.args.filter((a) => a === '--file')).toHaveLength(1);
+    expect(ocCmd.args).toContain(imgPath);
+    expect(ocCmd.args).not.toContain(txtPath);
+
+    // Gemini & Qwen receive --include-directories for upload dirs (and missing paths are safely skipped)
+    const geminiCmd = providerCommand({
+      member: { id: 'gm1', provider: 'gemini', model: 'gemini-2.5-pro', label: 'Gemini' },
+      cwd: dir,
+      prompt: 'Check UI',
+      attachments: [...attachments, { id: 'gone', name: 'missing.png', mimeType: 'image/png', size: 1, kind: 'image', path: join(dir, 'does-not-exist.png') }],
+      attachmentDirs: [dir],
+    });
+    expect(geminiCmd.args).toContain('--include-directories');
+    expect(geminiCmd.args).toContain(dir);
+    expect(geminiCmd.args).not.toContain(join(dir, 'does-not-exist.png'));
+
+    const qwenCmd = providerCommand({
+      member: { id: 'qw1', provider: 'qwen', model: 'qwen3-coder', label: 'Qwen' },
+      cwd: dir, prompt: 'Check UI', attachmentDirs: [dir],
+    });
+    expect(qwenCmd.args).toContain('--include-directories');
+    expect(qwenCmd.args).toContain(dir);
+
+    // ACP native image content block when promptCapabilities.image is true
+    const fakeAcp = join(dir, 'acp-image.mjs');
+    await writeFile(fakeAcp, `
+      import readline from 'node:readline';
+      const rl = readline.createInterface({ input: process.stdin });
+      const send = (obj) => process.stdout.write(JSON.stringify(obj) + '\\n');
+      rl.on('line', (line) => {
+        if (!line.trim()) return;
+        const msg = JSON.parse(line);
+        if (msg.method === 'initialize') {
+          send({ jsonrpc: '2.0', id: msg.id, result: {
+            protocolVersion: 1,
+            agentCapabilities: { loadSession: false, promptCapabilities: { image: true } },
+          } });
+        } else if (msg.method === 'session/new') {
+          send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 'acp-img-1' } });
+        } else if (msg.method === 'session/prompt') {
+          const blocks = msg.params.prompt || [];
+          const summary = blocks.map((b) => b.type === 'image' ? 'IMG:' + b.mimeType + ':' + b.data : 'TXT').join('|');
+          send({ jsonrpc: '2.0', method: 'session/update', params: {
+            sessionId: msg.params.sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: summary } },
+          } });
+          send({ jsonrpc: '2.0', id: msg.id, result: { stopReason: 'end_turn' } });
+        }
+      });
+    `, 'utf8');
+
+    let streamed = '';
+    await runAcpTurn(process.execPath, [fakeAcp], {
+      member: { id: 'a1', provider: 'antigravity', model: 'default', label: 'Antigravity' },
+      cwd: dir,
+      prompt: 'Inspect screenshot',
+      attachments,
+      permissionMode: 'workspace',
+      signal: new AbortController().signal,
+      onDelta: (d) => { streamed += d; },
+    });
+    expect(streamed).toBe(`TXT|IMG:image/png:${Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64')}`);
   });
 });

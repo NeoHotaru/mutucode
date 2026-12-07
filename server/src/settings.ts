@@ -7,10 +7,12 @@ import {
   type BrowserViewportMode,
   type ChatWidthMode,
   type ColorThemeId,
+  type ConsensusVoteThreshold,
   type CouncilMode,
   type PermissionMode,
   type PreferredEditor,
   type ProviderId,
+  type UpstreamContextMode,
 } from '../../shared/types';
 
 export function defaultSettings(workspaceDir: string): AppSettings {
@@ -61,6 +63,10 @@ export function defaultSettings(workspaceDir: string): AppSettings {
     defaultCouncilMode: 'debate',
     defaultCouncilRounds: 2,
     debateEarlyConsensus: true,
+    debateConsensusVote: false,
+    debateVoteThreshold: 'unanimous',
+    conciseDebate: true,
+    upstreamContextMode: 'smart',
     autoCascadeDownstream: false,
     maxReworkRounds: 2,
     maxConcurrentNodes: 6,
@@ -88,6 +94,8 @@ const VALID_VIEWPORTS = new Set<BrowserViewportMode>(['desktop', 'tablet', 'mobi
 const VALID_PROVIDERS = new Set<ProviderId>(ALL_PROVIDER_IDS);
 const VALID_PERMS = new Set<PermissionMode>(['plan', 'workspace', 'full']);
 const VALID_COUNCIL = new Set<CouncilMode>(['debate', 'relay']);
+const VALID_UPSTREAM_MODE = new Set<UpstreamContextMode>(['smart', 'full']);
+const VALID_VOTE_THRESHOLD = new Set<ConsensusVoteThreshold>(['unanimous', 'majority']);
 const VALID_SHORTCUTS = new Set(['enter', 'ctrl_enter']);
 const VALID_THINKING = new Set(['streaming', 'expanded', 'collapsed']);
 const VALID_BG = new Set(['dots', 'lines', 'none']);
@@ -183,6 +191,14 @@ export class SettingsStore {
       next.defaultCouncilRounds = patch.defaultCouncilRounds;
     }
     if (typeof patch.debateEarlyConsensus === 'boolean') next.debateEarlyConsensus = patch.debateEarlyConsensus;
+    if (typeof patch.debateConsensusVote === 'boolean') next.debateConsensusVote = patch.debateConsensusVote;
+    if (patch.debateVoteThreshold && VALID_VOTE_THRESHOLD.has(patch.debateVoteThreshold)) {
+      next.debateVoteThreshold = patch.debateVoteThreshold;
+    }
+    if (typeof patch.conciseDebate === 'boolean') next.conciseDebate = patch.conciseDebate;
+    if (patch.upstreamContextMode && VALID_UPSTREAM_MODE.has(patch.upstreamContextMode)) {
+      next.upstreamContextMode = patch.upstreamContextMode;
+    }
     if (typeof patch.autoCascadeDownstream === 'boolean') next.autoCascadeDownstream = patch.autoCascadeDownstream;
     if (typeof patch.maxReworkRounds === 'number' && Number.isInteger(patch.maxReworkRounds) && patch.maxReworkRounds >= 0 && patch.maxReworkRounds <= 5) {
       next.maxReworkRounds = patch.maxReworkRounds;

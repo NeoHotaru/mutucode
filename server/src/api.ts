@@ -2,6 +2,7 @@ import { createReadStream } from 'node:fs';
 import { pipeline } from 'node:stream/promises';
 import { Router, type Request, type Response } from 'express';
 import { ALL_PROVIDER_IDS, type AgentMember, type AppSettings, type CanvasDocument, type CouncilMode, type NodeKind, type PermissionMode, type ProviderId } from '../../shared/types';
+import { saveCanvasAttachment, validateCanvasAttachments } from './attachments';
 import { ApiError, DagEngine } from './dagEngine';
 import { CliAgentDriver, clearProviderCache, detectProviders, resolveProviderBinary } from './drivers';
 import { probeOpenAiModels } from './drivers/deepseek';
@@ -223,6 +224,7 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
     const baseCwd = typeof req.query.cwd === 'string' && req.query.cwd.trim() ? req.query.cwd.trim() : undefined;
     if (!rawPath) throw new ApiError(400, 'path query parameter is required.');
     const allowedRoots = [
+      store.dataDir,
       settingsStore.get().defaultWorkspaceDir,
       ...settingsStore.get().recentWorkspaces,
       ...store.documents().flatMap((c) => [
@@ -461,6 +463,19 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
     }
   });
 
+  api.post(`${root}/attachments`, mutate((canvas, req, res) => {
+    const input = json(req);
+    const name = nonempty(input.name, 'name');
+    const dataBase64 = string(input.dataBase64, 'dataBase64');
+    const mimeType = input.mimeType === undefined ? undefined : string(input.mimeType, 'mimeType');
+    try {
+      const attachment = saveCanvasAttachment(store.dataDir, canvas.id, { name, mimeType, dataBase64 });
+      res.status(201).json({ attachment });
+    } catch (err) {
+      throw new ApiError(400, err instanceof Error ? err.message : 'Unable to save attachment.');
+    }
+  }));
+
   api.post(nodes, mutate((canvas, req, res) => {
     const input = json(req);
     const node = engine.addNode(canvas, { ...optional(input, nodeFields), position: position(input.position, 'position') });
@@ -477,7 +492,19 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
   }));
   api.patch(nodeRoute, mutate((canvas, req, res) => {
     const node = engine.node(canvas, req.params.nodeId);
-    engine.updateNode(canvas, node, optional(json(req), { ...nodeFields, ...councilFields, cwd: string, position }));
+    const input = json(req);
+    let promptAttachments: ReturnType<typeof validateCanvasAttachments> | undefined;
+    if (input.promptAttachments !== undefined) {
+      try {
+        promptAttachments = validateCanvasAttachments(store.dataDir, canvas.id, input.promptAttachments);
+      } catch (err) {
+        throw new ApiError(400, err instanceof Error ? err.message : 'Invalid promptAttachments.');
+      }
+    }
+    engine.updateNode(canvas, node, {
+      ...optional(input, { ...nodeFields, ...councilFields, cwd: string, position }),
+      ...(promptAttachments !== undefined ? { promptAttachments } : {}),
+    });
     res.json({ node, canvas });
   }));
   api.delete(nodeRoute, mutate(async (canvas, req, res) => {
@@ -533,9 +560,22 @@ export function createApi(engine: DagEngine, settings?: SettingsStore): Router {
       input.mode === 'queue' || input.mode === 'steer' || input.mode === 'auto'
         ? input.mode
         : undefined;
+    let attachments: ReturnType<typeof validateCanvasAttachments> | undefined;
+    if (input.attachments !== undefined) {
+      try {
+        attachments = validateCanvasAttachments(store.dataDir, canvas.id, input.attachments);
+      } catch (err) {
+        throw new ApiError(400, err instanceof Error ? err.message : 'Invalid attachments.');
+      }
+    }
+    const rawMessage = input.message === undefined ? '' : string(input.message, 'message');
+    if (!rawMessage.trim() && (!attachments || attachments.length === 0)) {
+      throw new ApiError(400, 'message must contain text or at least one attachment.');
+    }
     const result = await engine.chat(canvas, engine.node(canvas, req.params.nodeId), {
       ...optional(input, { targetMemberId: nonempty }),
-      message: nonempty(input.message, 'message'),
+      message: rawMessage,
+      ...(attachments?.length ? { attachments } : {}),
       ...(mode ? { mode } : {}),
     });
     res.json({ ok: true, ...result });

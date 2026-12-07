@@ -38,6 +38,39 @@ export type NodeStatus =
 export type CouncilMode = 'debate' | 'relay';
 
 export type PermissionMode = 'plan' | 'workspace' | 'full';
+export type UpstreamContextMode = 'smart' | 'full';
+export type ConsensusVoteThreshold = 'unanimous' | 'majority';
+
+export interface TokenUsage {
+  inputTokens: number;
+  cachedInputTokens?: number;
+  outputTokens: number;
+  costUsd?: number;
+}
+
+export type AttachmentKind = 'image' | 'text' | 'file';
+
+export interface MessageAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  kind: AttachmentKind;
+  /** Server-side absolute path inside MutuCode's canvas upload directory */
+  path: string;
+  /** Safe raster image preview URL (/api/media?path=...) when kind === 'image' */
+  previewUrl?: string;
+}
+
+export interface UploadAttachmentRequest {
+  name: string;
+  mimeType?: string;
+  dataBase64: string;
+}
+
+export interface UploadAttachmentResponse {
+  attachment: MessageAttachment;
+}
 
 export type ActivityKind = 'thinking' | 'command' | 'read' | 'edit' | 'search' | 'tool';
 export type ActivityStatus = 'running' | 'done' | 'error';
@@ -198,6 +231,14 @@ export interface AppSettings {
   defaultCouncilMode: CouncilMode;
   defaultCouncilRounds: number;
   debateEarlyConsensus: boolean;
+  /** Optional ratification vote by the remaining council members whenever early [CONSENSUS] triggers */
+  debateConsensusVote?: boolean;
+  /** Threshold for early-consensus ratification vote: unanimous (single-veto) or majority (>50%) */
+  debateVoteThreshold?: ConsensusVoteThreshold;
+  /** Encourage concise delta-focused critiques during debate review rounds to cut output token burn */
+  conciseDebate?: boolean;
+  /** Smart slimmed upstream handoff vs full verbatim upstream injection */
+  upstreamContextMode?: UpstreamContextMode;
   autoCascadeDownstream: boolean;
   maxReworkRounds: number; // 0..5, default 2
   maxConcurrentNodes?: number; // 0 = unlimited, 1..16, default 6
@@ -298,8 +339,13 @@ export interface NodeMessage {
   model?: string;
   senderLabel: string;
   content: string;
+  attachments?: MessageAttachment[];
   activities?: ToolActivity[];
   round?: number;
+  /** Present when this message was an early-consensus ratification vote */
+  vote?: 'approve' | 'reject';
+  /** Real token/cache telemetry reported by the provider for this turn (omitted when unavailable) */
+  usage?: TokenUsage;
   streaming?: boolean;
   createdAt: string;
 }
@@ -311,7 +357,11 @@ export interface CouncilCheckpoint {
   memberId: string;
   memberLabel: string;
   transcript: string[];
+  /** Per-member transcript cursor keyed by memberId so warm resumes only send delta turns */
+  memberLastSeenIndex?: Record<string, number>;
   roundFinal: string[];
+  /** Raw speaker outputs for the current round, aligned with members[0..k] for accurate handoff on checkpoint resume */
+  roundRawOutputs?: string[];
   roundReviewers: number;
   roundAgreements: number;
   wasChat: boolean;
@@ -322,6 +372,7 @@ export type ChatDeliveryMode = 'auto' | 'queue' | 'steer';
 export interface QueuedNodeMessage {
   id: string;
   message: string;
+  attachments?: MessageAttachment[];
   targetMemberId?: string;
   createdAt: string;
 }
@@ -335,6 +386,8 @@ export interface CanvasNodeData {
   members: AgentMember[];
   /** Main task prompt assigned to this node */
   prompt: string;
+  /** Optional files/images attached to the initial task prompt */
+  promptAttachments?: MessageAttachment[];
   /** Optional override cwd; defaults to canvas.workspaceDir */
   cwd?: string;
   /** Optional isolated git worktree per node */
@@ -354,8 +407,16 @@ export interface CanvasNodeData {
   councilCheckpoint?: CouncilCheckpoint;
   status: NodeStatus;
   errorMessage?: string;
-  /** Last final output summary passed downstream to connected child nodes */
+  /** Last final output summary shown in deliverables */
   lastOutput: string;
+  /** Slimmed converged synthesis passed downstream in 'smart' upstream mode */
+  handoffOutput?: string;
+  /** Hash of the upstream outputs/delegations last injected into active member sessions (excludes git_status) */
+  lastInjectedContextHash?: string;
+  /** Per-member injected upstream hash so @member chats or warm council rounds never miss or double-inject upstream */
+  memberInjectedContextHash?: Record<string, string>;
+  /** Cumulative token usage across messages in this node (present only when providers report usage) */
+  usage?: TokenUsage;
   /** Optional per-child tailored tasks delegated by this node (<delegate to="..."> blocks), keyed by target child nodeId */
   delegatedTasks?: Record<string, string>;
   /** True when this node finished in manual-approval mode and is waiting for the user to approve advancing to downstream nodes */
@@ -430,6 +491,7 @@ export interface UpdateNodeRequest {
   position?: { x: number; y: number };
   members?: AgentMember[];
   prompt?: string;
+  promptAttachments?: MessageAttachment[];
   cwd?: string;
   useWorktree?: boolean;
   permissionMode?: PermissionMode;
@@ -449,6 +511,8 @@ export interface MergeNodesRequest {
 
 export interface SendNodeChatRequest {
   message: string;
+  /** Optional uploaded files/images attached to this message */
+  attachments?: MessageAttachment[];
   /** Optional memberId to @mention a specific model inside a council node */
   targetMemberId?: string;
   /** When node is running: 'queue' runs after current turn/speaker, 'steer' interrupts immediately and steers now. */

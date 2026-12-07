@@ -1,5 +1,10 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent } from 'react';
+import type {
+  ChangeEvent as ReactChangeEvent,
+  ClipboardEvent as ReactClipboardEvent,
+  DragEvent as ReactDragEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+} from 'react';
 import {
   ArrowLeft,
   ArrowUp,
@@ -10,11 +15,15 @@ import {
   ChevronRight,
   Clock3,
   CornerDownRight,
+  File as FileIcon,
+  FileText,
   GitBranch,
   Globe,
   ListPlus,
+  Loader2,
   Lock,
   PanelRight,
+  Paperclip,
   Pencil,
   Plus,
   RotateCw,
@@ -31,6 +40,7 @@ import type {
   ChatDeliveryMode,
   CouncilMode,
   DetectedProvider,
+  MessageAttachment,
   NodeMessage,
   ProviderId,
   QueuedNodeMessage,
@@ -41,7 +51,7 @@ import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
 import { renderMarkdown } from '../markdown';
 import { useSettings } from '../settings';
-import { errorText, formatElapsed, useNow } from '../util';
+import { errorText, formatElapsed, formatUsageParts, useNow } from '../util';
 import { Switch } from './ui/switch';
 import { Button, IconButton } from './ui/button';
 import { useToast } from './Toast';
@@ -65,6 +75,107 @@ interface Props {
 }
 
 const composerDrafts = new Map<string, string>();
+const composerAttachmentDrafts = new Map<string, MessageAttachment[]>();
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024;
+const MAX_UPLOAD_COUNT = 10;
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const res = typeof reader.result === 'string' ? reader.result : '';
+      const comma = res.indexOf(',');
+      resolve(comma >= 0 ? res.slice(comma + 1) : res);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error('Failed to read file.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function AttachmentStrip({
+  attachments,
+  onRemove,
+  onPreviewImage,
+  compact = false,
+}: {
+  attachments: MessageAttachment[];
+  onRemove?: (id: string) => void;
+  onPreviewImage?: (url: string, name: string) => void;
+  compact?: boolean;
+}) {
+  const { t } = useI18n();
+  if (!attachments.length) return null;
+  return (
+    <div className="flex flex-wrap items-center gap-2">
+      {attachments.map((att) =>
+        att.kind === 'image' && att.previewUrl ? (
+          <div
+            key={att.id}
+            className="group relative overflow-hidden rounded-lg border border-[var(--border)] bg-[var(--secondary)]"
+            title={`${att.name} (${formatFileSize(att.size)})`}
+          >
+            <button
+              type="button"
+              onClick={() => onPreviewImage?.(att.previewUrl!, att.name)}
+              className="block focus:outline-none"
+            >
+              <img
+                src={att.previewUrl}
+                alt={att.name}
+                className={cn(
+                  'block object-cover transition-transform duration-150 group-hover:scale-[1.03]',
+                  compact ? 'h-12 w-12' : 'h-16 w-16',
+                )}
+              />
+            </button>
+            {onRemove && (
+              <button
+                type="button"
+                onClick={() => onRemove(att.id)}
+                title={t('removeAttachment')}
+                className="absolute right-0.5 top-0.5 grid h-4 w-4 place-items-center rounded-full bg-black/70 text-white opacity-90 transition-opacity hover:bg-black"
+              >
+                <X size={10} />
+              </button>
+            )}
+          </div>
+        ) : (
+          <div
+            key={att.id}
+            title={`${att.name} (${formatFileSize(att.size)})`}
+            className="inline-flex max-w-[220px] items-center gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--secondary)]/85 px-2 py-1 text-[11.5px] text-[var(--foreground)]"
+          >
+            {att.kind === 'text' ? (
+              <FileText size={13} className="shrink-0 text-[var(--muted-foreground)]" />
+            ) : (
+              <FileIcon size={13} className="shrink-0 text-[var(--muted-foreground)]" />
+            )}
+            <span className="min-w-0 flex-1 truncate font-medium">{att.name}</span>
+            <span className="shrink-0 font-mono text-[10px] text-[var(--muted-foreground)]">
+              {formatFileSize(att.size)}
+            </span>
+            {onRemove && (
+              <button
+                type="button"
+                onClick={() => onRemove(att.id)}
+                title={t('removeAttachment')}
+                className="ml-0.5 grid h-4 w-4 shrink-0 place-items-center rounded text-[var(--muted-foreground)] transition-colors hover:bg-[var(--foreground)]/10 hover:text-[var(--foreground)]"
+              >
+                <X size={10} />
+              </button>
+            )}
+          </div>
+        ),
+      )}
+    </div>
+  );
+}
 
 function isDefaultTitle(title: string | undefined, untitledLabel: string, blankLabel: string): boolean {
   if (!title || !title.trim()) return true;
@@ -108,12 +219,14 @@ const MessageItem = memo(function MessageItem({
   cwd,
   providers,
   onOpenFile,
+  onPreviewImage,
 }: {
   m: NodeMessage;
   node: CanvasNodeData;
   cwd: string;
   providers: ProviderMap;
   onOpenFile: (path: string) => void;
+  onPreviewImage: (url: string, name: string) => void;
 }) {
   const { t } = useI18n();
   const time = useMemo(() => {
@@ -139,9 +252,16 @@ const MessageItem = memo(function MessageItem({
           </span>
           <span className="nm-timestamp font-mono">{time}</span>
         </div>
-        <div className="text-[var(--foreground)]">
-          <Markdown content={m.content} cwd={cwd} />
-        </div>
+        {m.attachments && m.attachments.length > 0 && (
+          <div className={cn(m.content.trim() && 'mb-2')}>
+            <AttachmentStrip attachments={m.attachments} onPreviewImage={onPreviewImage} />
+          </div>
+        )}
+        {m.content.trim() && (
+          <div className="text-[var(--foreground)]">
+            <Markdown content={m.content} cwd={cwd} />
+          </div>
+        )}
       </div>
     );
   }
@@ -168,8 +288,33 @@ const MessageItem = memo(function MessageItem({
         {typeof m.round === 'number' && (
           <span className="font-mono text-[10.5px] text-[var(--muted-foreground)]">· {t('roundBadge', { n: m.round })}</span>
         )}
+        {m.vote && (
+          <span
+            className={cn(
+              'rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold tracking-wide',
+              m.vote === 'approve'
+                ? 'bg-[var(--success)]/12 text-[var(--success)]'
+                : 'bg-[var(--warning)]/14 text-[var(--warning)]',
+            )}
+          >
+            {m.vote === 'approve' ? `✓ ${t('voteApproveBadge')}` : `✕ ${t('voteRejectBadge')}`}
+          </span>
+        )}
         {m.streaming && <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] animate-pulse" />}
-        <span className="nm-timestamp ml-auto font-mono text-[10.5px] text-[var(--muted-foreground)]">{time}</span>
+        {m.usage && (() => {
+          const u = formatUsageParts(m.usage);
+          return (
+            <span
+              title={u.tooltip}
+              className="ml-auto font-mono text-[10px] tabular-nums text-[var(--muted-foreground)]/80"
+            >
+              {u.inline}
+            </span>
+          );
+        })()}
+        <span className={cn('nm-timestamp font-mono text-[10.5px] text-[var(--muted-foreground)]', !m.usage && 'ml-auto')}>
+          {time}
+        </span>
       </div>
 
       {/* Borderless compact tool execution log */}
@@ -252,6 +397,14 @@ export function NodeThreadView({
   }, [node.title, node.id]);
 
   const [text, setText] = useState(() => composerDrafts.get(node.id) ?? (node.messages.length === 0 ? node.prompt : ''));
+  const [attachments, setAttachments] = useState<MessageAttachment[]>(
+    () => composerAttachmentDrafts.get(node.id) ?? (node.messages.length === 0 ? (node.promptAttachments ?? []) : []),
+  );
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [dragActive, setDragActive] = useState(false);
+  const dragDepthRef = useRef(0);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [lightboxImage, setLightboxImage] = useState<{ url: string; name: string } | null>(null);
   const [targetMemberId, setTargetMemberId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [showUpstreamPreview, setShowUpstreamPreview] = useState(false);
@@ -333,6 +486,7 @@ export function NodeThreadView({
 
   useEffect(() => {
     setText(composerDrafts.get(node.id) ?? (node.messages.length === 0 ? node.prompt : ''));
+    setAttachments(composerAttachmentDrafts.get(node.id) ?? (node.messages.length === 0 ? (node.promptAttachments ?? []) : []));
     setTargetMemberId(null);
   }, [node.id]);
 
@@ -341,13 +495,22 @@ export function NodeThreadView({
   }, [node.id, text]);
 
   useEffect(() => {
+    if (attachments.length > 0) composerAttachmentDrafts.set(node.id, attachments);
+    else composerAttachmentDrafts.delete(node.id);
+  }, [node.id, attachments]);
+
+  useEffect(() => {
     if (targetMemberId && !node.members.some((m) => m.id === targetMemberId)) setTargetMemberId(null);
   }, [node.members, targetMemberId]);
 
-  // Esc returns to canvas when not editing an input
+  // Esc closes lightbox first, then blurs inputs, then returns to canvas
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape' || e.defaultPrevented) return;
+      if (lightboxImage) {
+        setLightboxImage(null);
+        return;
+      }
       const active = document.activeElement as HTMLElement | null;
       if (active && (active.tagName === 'INPUT' || active.tagName === 'TEXTAREA' || active.isContentEditable)) {
         active.blur();
@@ -357,7 +520,7 @@ export function NodeThreadView({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [onBack]);
+  }, [onBack, lightboxImage]);
 
   // Auto-scroll feed
   const feedRef = useRef<HTMLDivElement>(null);
@@ -699,24 +862,176 @@ export function NodeThreadView({
     dragSessionCleanupRef.current = cleanup;
   };
 
+  const activeNodeIdRef = useRef(node.id);
+  activeNodeIdRef.current = node.id;
+  const attachmentsRef = useRef(attachments);
+  attachmentsRef.current = attachments;
+  const inFlightUploadsRef = useRef(0);
+
+  const uploadFiles = useCallback(
+    async (incoming: FileList | File[]) => {
+      const files = Array.from(incoming);
+      if (files.length === 0) return;
+      const targetNodeId = activeNodeIdRef.current;
+
+      const currentCount = attachmentsRef.current.length + inFlightUploadsRef.current;
+      const availableSlots = Math.max(0, MAX_UPLOAD_COUNT - currentCount);
+      if (availableSlots <= 0) {
+        toast.push('error', t('attachmentTooMany', { max: MAX_UPLOAD_COUNT }));
+        return;
+      }
+      if (files.length > availableSlots) {
+        toast.push('error', t('attachmentTooMany', { max: MAX_UPLOAD_COUNT }));
+      }
+      const batch = files.slice(0, availableSlots);
+      const valid: File[] = [];
+      for (const file of batch) {
+        if (file.size > MAX_UPLOAD_BYTES) {
+          toast.push('error', t('attachmentTooLarge', { name: file.name || 'file' }));
+          continue;
+        }
+        valid.push(file);
+      }
+      if (valid.length === 0) return;
+
+      inFlightUploadsRef.current += valid.length;
+      setUploadingCount((c) => c + valid.length);
+      try {
+        const settled = await Promise.allSettled(
+          valid.map(async (file) => {
+            const dataBase64 = await fileToBase64(file);
+            const fallbackName = file.type.startsWith('image/')
+              ? `pasted-${Date.now()}.${file.type.split('/')[1]?.replace('jpeg', 'jpg') || 'png'}`
+              : `file-${Date.now()}`;
+            const res = await api.uploadAttachment(cid, {
+              name: file.name || fallbackName,
+              mimeType: file.type || undefined,
+              dataBase64,
+            });
+            return res.attachment;
+          }),
+        );
+        const uploaded: MessageAttachment[] = [];
+        let firstError: unknown;
+        for (const item of settled) {
+          if (item.status === 'fulfilled') uploaded.push(item.value);
+          else if (!firstError) firstError = item.reason;
+        }
+        if (firstError) fail(firstError);
+        if (uploaded.length > 0) {
+          if (activeNodeIdRef.current === targetNodeId) {
+            setAttachments((prev) => [...prev, ...uploaded].slice(0, MAX_UPLOAD_COUNT));
+          } else {
+            const prior = composerAttachmentDrafts.get(targetNodeId) ?? [];
+            composerAttachmentDrafts.set(targetNodeId, [...prior, ...uploaded].slice(0, MAX_UPLOAD_COUNT));
+          }
+        }
+      } finally {
+        inFlightUploadsRef.current = Math.max(0, inFlightUploadsRef.current - valid.length);
+        setUploadingCount((c) => Math.max(0, c - valid.length));
+      }
+    },
+    [cid, fail, t, toast],
+  );
+
+  const onFileInputChange = (e: ReactChangeEvent<HTMLInputElement>) => {
+    if (e.target.files?.length) {
+      void uploadFiles(e.target.files);
+    }
+    e.target.value = '';
+  };
+
+  const onComposerPaste = (e: ReactClipboardEvent<HTMLTextAreaElement>) => {
+    const dt = e.clipboardData;
+    if (!dt) return;
+    const files: File[] = [];
+    if (dt.files && dt.files.length > 0) {
+      files.push(...Array.from(dt.files));
+    } else if (dt.items) {
+      for (const item of Array.from(dt.items)) {
+        if (item.kind === 'file') {
+          const f = item.getAsFile();
+          if (f) files.push(f);
+        }
+      }
+    }
+    if (files.length === 0) return;
+    // If clipboard has files/screenshots and no meaningful plain text, prevent empty/filename paste
+    const plain = dt.getData('text/plain');
+    if (!plain || !plain.trim()) {
+      e.preventDefault();
+    }
+    void uploadFiles(files);
+  };
+
+  const hasDraggedFiles = (e: ReactDragEvent) => Array.from(e.dataTransfer.types ?? []).includes('Files');
+
+  const onThreadDragEnter = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current += 1;
+    setDragActive(true);
+  };
+
+  const onThreadDragOver = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'copy';
+  };
+
+  const onThreadDragLeave = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+    if (dragDepthRef.current === 0) setDragActive(false);
+  };
+
+  const onThreadDrop = (e: ReactDragEvent<HTMLDivElement>) => {
+    if (!hasDraggedFiles(e)) return;
+    e.preventDefault();
+    dragDepthRef.current = 0;
+    setDragActive(false);
+    if (e.dataTransfer.files?.length) {
+      void uploadFiles(e.dataTransfer.files);
+    }
+  };
+
+  const removeAttachment = (id: string) => {
+    setAttachments((prev) => prev.filter((a) => a.id !== id));
+  };
+
+  const openLightbox = useCallback((url: string, name: string) => {
+    setLightboxImage({ url, name });
+  }, []);
+
   const savePromptDraftOnly = async () => {
     const clean = text.trim();
-    if (!clean) return;
-    await patch({ prompt: clean });
+    if (!clean && attachments.length === 0) return;
+    await patch({
+      ...(clean || node.prompt ? { prompt: clean } : {}),
+      promptAttachments: attachments,
+    });
     toast.push('success', t('saved'));
   };
 
   const handleSubmit = async (deliveryMode?: ChatDeliveryMode) => {
     const clean = text.trim();
+    const pendingAttachments = attachments;
+    const hasContent = Boolean(clean || pendingAttachments.length > 0);
+    if (uploadingCount > 0) return;
+
     if (busy) {
-      if (!clean || submitting) return;
+      if (!hasContent || submitting) return;
       const mode: ChatDeliveryMode = deliveryMode === 'steer' ? 'steer' : 'queue';
       setSubmitting(true);
       try {
         setText('');
+        setAttachments([]);
         composerDrafts.delete(node.id);
+        composerAttachmentDrafts.delete(node.id);
         const res = await api.chat(cid, node.id, {
           message: clean,
+          ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}),
           targetMemberId: council && targetMemberId ? targetMemberId : undefined,
           mode,
         });
@@ -727,6 +1042,7 @@ export function NodeThreadView({
         }
       } catch (err) {
         setText(clean);
+        setAttachments(pendingAttachments);
         fail(err);
       } finally {
         setSubmitting(false);
@@ -734,7 +1050,7 @@ export function NodeThreadView({
       return;
     }
 
-    if ((!clean && (!hasIncomingDelegation || hasMessages)) || submitting) return;
+    if ((!hasContent && (!hasIncomingDelegation || hasMessages)) || submitting) return;
 
     let effectiveMembers = node.members;
     if (effectiveMembers.length === 0) {
@@ -762,6 +1078,7 @@ export function NodeThreadView({
       if (!hasMessages) {
         const patchBody: UpdateNodeRequest = {
           ...(clean ? { prompt: clean } : {}),
+          promptAttachments: pendingAttachments,
           members: effectiveMembers,
           kind: kindForMembers(effectiveMembers),
         };
@@ -774,27 +1091,34 @@ export function NodeThreadView({
           isDefaultTitle(node.title, untitledStr, blankStr) ||
           (autoModelTitle && node.title === autoModelTitle) ||
           (autoProvTitle && node.title === autoProvTitle);
-        if (clean && settings.autoTitleNodes && isAutoNodeTitle) {
-          patchBody.title = clean.split(/\r?\n/)[0].slice(0, 42);
+        const titleCandidate = clean || pendingAttachments.map((a) => a.name).join(', ');
+        if (titleCandidate && settings.autoTitleNodes && isAutoNodeTitle) {
+          patchBody.title = titleCandidate.split(/\r?\n/)[0].slice(0, 42);
         }
         const updated = await patch(patchBody);
         if (!updated) return;
         setText('');
+        setAttachments([]);
         composerDrafts.delete(node.id);
+        composerAttachmentDrafts.delete(node.id);
         await api.runNode(cid, node.id);
         if (upstreamPending) {
           toast.push('info', t('queuedForUpstream'));
         }
       } else {
         setText('');
+        setAttachments([]);
         composerDrafts.delete(node.id);
+        composerAttachmentDrafts.delete(node.id);
         await api.chat(cid, node.id, {
           message: clean,
+          ...(pendingAttachments.length ? { attachments: pendingAttachments } : {}),
           targetMemberId: council && targetMemberId ? targetMemberId : undefined,
         });
       }
     } catch (err) {
       setText(clean);
+      setAttachments(pendingAttachments);
       fail(err);
     } finally {
       setSubmitting(false);
@@ -821,6 +1145,19 @@ export function NodeThreadView({
     try {
       await api.cancelQueuedMessage(cid, node.id, item.id);
       setText(item.message);
+      if (item.attachments?.length) {
+        setAttachments((prev) => {
+          const seen = new Set(prev.map((a) => a.path));
+          const merged = [...prev];
+          for (const a of item.attachments!) {
+            if (!seen.has(a.path)) {
+              seen.add(a.path);
+              merged.push(a);
+            }
+          }
+          return merged.slice(0, MAX_UPLOAD_COUNT);
+        });
+      }
       if (item.targetMemberId) setTargetMemberId(item.targetMemberId);
       composerRef.current?.focus();
     } catch (err) {
@@ -1080,6 +1417,32 @@ export function NodeThreadView({
         </div>
       )}
 
+      {/* Attached files & images preview tray inside composer */}
+      {(attachments.length > 0 || uploadingCount > 0) && (
+        <div className="flex flex-wrap items-center gap-2 border-b border-[var(--border)]/70 px-3 pt-2.5 pb-2">
+          <AttachmentStrip
+            attachments={attachments}
+            compact
+            onRemove={removeAttachment}
+            onPreviewImage={openLightbox}
+          />
+          {uploadingCount > 0 && (
+            <div className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-dashed border-[var(--border-strong)] px-2 text-[11px] text-[var(--muted-foreground)]">
+              <Loader2 size={12} className="animate-spin" />
+              <span>{t('uploadingFiles')}</span>
+            </div>
+          )}
+        </div>
+      )}
+
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        onChange={onFileInputChange}
+        className="hidden"
+      />
+
       <textarea
         ref={composerRef}
         value={text}
@@ -1101,6 +1464,7 @@ export function NodeThreadView({
           setText(next);
           syncMentionFromInput(next, e.target.selectionStart);
         }}
+        onPaste={onComposerPaste}
         onClick={(e) => syncMentionFromInput(e.currentTarget.value, e.currentTarget.selectionStart)}
         onKeyUp={(e) => {
           if (['ArrowDown', 'ArrowUp', 'Enter', 'Tab', 'Escape'].includes(e.key)) return;
@@ -1233,6 +1597,20 @@ export function NodeThreadView({
         </div>
 
         <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            disabled={submitting || uploadingCount > 0}
+            onClick={() => fileInputRef.current?.click()}
+            title={t('attachFilesBtn')}
+            aria-label={t('attachFilesBtn')}
+            className={cn(
+              'grid h-7 w-7 place-items-center rounded-md border border-transparent text-[var(--muted-foreground)] transition-colors hover:bg-[var(--foreground)]/[0.06] hover:text-[var(--foreground)] disabled:opacity-40',
+              attachments.length > 0 && 'border-[var(--border)] bg-[var(--secondary)] text-[var(--foreground)]',
+            )}
+          >
+            {uploadingCount > 0 ? <Loader2 size={13} className="animate-spin" /> : <Paperclip size={13} />}
+          </button>
+
           <PermissionPicker
             value={node.permissionMode ?? 'workspace'}
             disabled={busy}
@@ -1240,7 +1618,7 @@ export function NodeThreadView({
             onChange={(permissionMode) => void patch({ permissionMode })}
           />
 
-          {!hasMessages && text.trim() && text.trim() !== node.prompt && (
+          {!hasMessages && (text.trim() || attachments.length > 0) && (text.trim() !== node.prompt || attachments.length !== (node.promptAttachments?.length ?? 0)) && (
             <button
               type="button"
               onClick={() => void savePromptDraftOnly()}
@@ -1253,11 +1631,11 @@ export function NodeThreadView({
 
           {busy ? (
             <div className="flex items-center gap-1.5">
-              {text.trim() && (
+              {(text.trim() || attachments.length > 0) && (
                 <>
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || uploadingCount > 0}
                     onClick={() => void handleSubmit('queue')}
                     title={t('queueSendTip')}
                     className="inline-flex h-7 items-center gap-1 rounded-md border border-[var(--border-strong)] bg-[var(--secondary)] px-2 text-[11.5px] font-medium text-[var(--foreground)] transition-colors hover:bg-[var(--foreground)]/[0.08] disabled:opacity-45"
@@ -1267,7 +1645,7 @@ export function NodeThreadView({
                   </button>
                   <button
                     type="button"
-                    disabled={submitting}
+                    disabled={submitting || uploadingCount > 0}
                     onClick={() => void handleSubmit('steer')}
                     title={t('steerNowTip')}
                     className="inline-flex h-7 items-center gap-1 rounded-md bg-[var(--primary)] px-2 text-[11.5px] font-medium text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-45"
@@ -1289,9 +1667,9 @@ export function NodeThreadView({
           ) : (
             <button
               type="button"
-              disabled={(!text.trim() && (!hasIncomingDelegation || hasMessages)) || submitting}
+              disabled={(!text.trim() && attachments.length === 0 && (!hasIncomingDelegation || hasMessages)) || submitting || uploadingCount > 0}
               onClick={() => void handleSubmit()}
-              title={hasIncomingDelegation && !text.trim() ? t('runDelegated') : t('send')}
+              title={hasIncomingDelegation && !text.trim() && attachments.length === 0 ? t('runDelegated') : t('send')}
               className="grid h-7 w-7 place-items-center rounded-md bg-[var(--primary)] text-[var(--primary-foreground)] transition-opacity hover:opacity-90 disabled:opacity-25"
             >
               <ArrowUp size={14} strokeWidth={2.2} />
@@ -1303,7 +1681,19 @@ export function NodeThreadView({
   );
 
   return (
-    <div className="flex h-full min-h-0 flex-col bg-[var(--background)]">
+    <div
+      onDragEnter={onThreadDragEnter}
+      onDragOver={onThreadDragOver}
+      onDragLeave={onThreadDragLeave}
+      onDrop={onThreadDrop}
+      className="relative flex h-full min-h-0 flex-col bg-[var(--background)]"
+    >
+      {dragActive && (
+        <div className="pointer-events-none absolute inset-2 z-50 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-[var(--ring-accent)] bg-[var(--background)]/85 backdrop-blur-[2px]">
+          <Paperclip size={24} className="text-[var(--ring-accent)]" />
+          <span className="text-[13px] font-medium text-[var(--foreground)]">{t('dropFilesHint')}</span>
+        </div>
+      )}
       {/* Unified 40px Workbench Header */}
       <header className="flex h-10 shrink-0 items-center justify-between gap-2 border-b border-[var(--border)] px-3">
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -1555,6 +1945,23 @@ export function NodeThreadView({
             className="min-h-0 flex-1 overflow-y-auto px-5 py-5"
           >
             <div className="mx-auto w-full max-w-[var(--chat-max-w,780px)] space-y-5">
+              {node.promptAttachments && node.promptAttachments.length > 0 && (
+                <div className="rounded-lg border border-[var(--border)] bg-[var(--secondary)]/65 px-3.5 py-2.5">
+                  <div className="mb-1 flex items-center justify-between gap-2 text-[11px] text-[var(--muted-foreground)]">
+                    <span className="font-medium text-[var(--foreground)]/80">
+                      {t('you')} · {t('initialTaskAttachments')}
+                    </span>
+                  </div>
+                  <div className={cn(node.prompt.trim() && 'mb-2')}>
+                    <AttachmentStrip attachments={node.promptAttachments} onPreviewImage={openLightbox} />
+                  </div>
+                  {node.prompt.trim() && (
+                    <div className="text-[var(--foreground)]">
+                      <Markdown content={node.prompt} cwd={node.worktreePath ?? node.cwd ?? canvas.workspaceDir} />
+                    </div>
+                  )}
+                </div>
+              )}
               {node.messages.map((m) => (
                 <MessageItem
                   key={m.id}
@@ -1563,6 +1970,7 @@ export function NodeThreadView({
                   cwd={node.worktreePath ?? node.cwd ?? canvas.workspaceDir}
                   providers={providerMap}
                   onOpenFile={onOpenFile}
+                  onPreviewImage={openLightbox}
                 />
               ))}
               {node.errorMessage && (
@@ -1705,8 +2113,14 @@ export function NodeThreadView({
                               </span>
                             )}
                             <span className="min-w-0 flex-1 truncate text-[var(--foreground)]">
-                              {item.message}
+                              {item.message || (item.attachments?.length ? item.attachments.map((a) => a.name).join(', ') : '')}
                             </span>
+                            {item.attachments && item.attachments.length > 0 && (
+                              <span className="inline-flex shrink-0 items-center gap-1 rounded bg-[var(--secondary)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--muted-foreground)]">
+                                <Paperclip size={10} />
+                                {item.attachments.length}
+                              </span>
+                            )}
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
                             <button
@@ -1747,6 +2161,34 @@ export function NodeThreadView({
             </div>
           </div>
         </>
+      )}
+
+      {lightboxImage && (
+        <div
+          onClick={() => setLightboxImage(null)}
+          className="fixed inset-0 z-[100] flex items-center justify-center bg-black/80 p-6 backdrop-blur-xs"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="relative flex max-h-[90vh] max-w-[90vw] flex-col items-center gap-2"
+          >
+            <button
+              type="button"
+              onClick={() => setLightboxImage(null)}
+              className="absolute -right-2 -top-2 grid h-7 w-7 place-items-center rounded-full bg-[var(--card)] text-[var(--foreground)] shadow-lg ring-1 ring-[var(--border-strong)] hover:bg-[var(--secondary)]"
+            >
+              <X size={14} />
+            </button>
+            <img
+              src={lightboxImage.url}
+              alt={lightboxImage.name}
+              className="max-h-[82vh] max-w-[86vw] rounded-xl border border-white/15 object-contain shadow-2xl"
+            />
+            <span className="max-w-[80vw] truncate rounded-md bg-black/65 px-2.5 py-1 font-mono text-[11px] text-white/90">
+              {lightboxImage.name}
+            </span>
+          </div>
+        </div>
       )}
     </div>
   );

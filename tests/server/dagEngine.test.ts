@@ -3,6 +3,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { AgentMember, CanvasDocument, CanvasNodeData, ServerWsEvent } from '../../shared/types';
+import { saveCanvasAttachment } from '../../server/src/attachments';
 import { DagEngine, parseDelegations } from '../../server/src/dagEngine';
 import { defaultSettings } from '../../server/src/settings';
 import { execFileAsync } from '../../server/src/drivers/process';
@@ -15,7 +16,7 @@ const member = (id = 'm-1', provider: AgentMember['provider'] = 'claude'): Agent
 });
 
 class ControlledDriver implements AgentDriver {
-  calls: Array<AgentRunRequest & { finish: (output: string) => void; fail: (error: Error) => void }> = [];
+  calls: Array<AgentRunRequest & { finish: (output: string, extra?: Partial<AgentRunResult>) => void; fail: (error: Error) => void }> = [];
   aborts: string[] = [];
 
   run(request: AgentRunRequest): Promise<AgentRunResult> {
@@ -27,10 +28,10 @@ class ControlledDriver implements AgentDriver {
       request.signal.addEventListener('abort', abort, { once: true });
       this.calls.push({
         ...request,
-        finish: (output) => {
+        finish: (output, extra) => {
           request.signal.removeEventListener('abort', abort);
           request.onDelta(output);
-          resolve({ sessionId: `session-${request.member.id}` });
+          resolve({ sessionId: `session-${request.member.id}`, ...extra });
         },
         fail: (error) => {
           request.signal.removeEventListener('abort', abort);
@@ -249,7 +250,9 @@ describe('DagEngine', () => {
     await calls(5);
     expect(driver.calls[4].member.sessionId).toBe('session-critic');
     expect(driver.calls[4].prompt).toContain('Reconsider the premise');
-    expect(driver.calls[4].prompt).toContain('final consensus');
+    // Warm resumed targeted follow-up skips duplicating prior history while coldPrompt retains it for fallback
+    expect(driver.calls[4].prompt).not.toContain('final consensus');
+    expect(driver.calls[4].coldPrompt).toContain('final consensus');
     driver.calls[4].finish('updated critique');
     await vi.waitFor(() => expect(council.status).toBe('done'));
     expect(driver.calls).toHaveLength(5);
@@ -397,21 +400,35 @@ describe('DagEngine', () => {
     await vi.waitFor(() => expect(b.status).toBe('done'));
   });
 
-  it('injects upstream context on follow-up chat turns and records a visible upstream activity', async () => {
+  it('deduplicates unchanged upstream context on warm follow-up chat and re-injects when upstream changes', async () => {
     const [a, b] = ['Source', 'Reviewer'].map((title) => add(title));
     engine.addEdge(canvas, a.id, b.id);
     engine.runNode(canvas, a);
     await calls(1);
     driver.calls[0].finish('upstream architecture decision');
     await calls(2);
+    expect(driver.calls[1].prompt).toContain('<upstream_context>');
+    expect(driver.calls[1].prompt).toContain('upstream architecture decision');
     driver.calls[1].finish('initial review');
     await vi.waitFor(() => expect(b.status).toBe('done'));
 
+    // Warm follow-up with unchanged upstream: omits redundant <upstream_context> from delta prompt, keeps it in coldPrompt
     engine.chat(canvas, b, { message: 'Did you see upstream?' });
     await calls(3);
-    expect(driver.calls[2].prompt).toContain('<upstream_context>');
-    expect(driver.calls[2].prompt).toContain('upstream architecture decision');
-    driver.calls[2].finish('Yes I see it');
+    expect(driver.calls[2].prompt).not.toContain('<upstream_context>');
+    expect(driver.calls[2].coldPrompt).toContain('<upstream_context>');
+    expect(driver.calls[2].coldPrompt).toContain('upstream architecture decision');
+    driver.calls[2].finish('Yes I already have it in session');
+    await vi.waitFor(() => expect(b.status).toBe('done'));
+
+    // Upstream updates manually -> next follow-up detects hash change, re-injects <upstream_context>, and records activity
+    a.lastOutput = 'revised upstream architecture v2';
+    a.handoffOutput = 'revised upstream architecture v2';
+    engine.chat(canvas, b, { message: 'Check the revised upstream' });
+    await calls(4);
+    expect(driver.calls[3].prompt).toContain('<upstream_context>');
+    expect(driver.calls[3].prompt).toContain('revised upstream architecture v2');
+    driver.calls[3].finish('Reviewed v2');
     await vi.waitFor(() => expect(b.status).toBe('done'));
     const lastAssistant = b.messages.at(-1);
     expect(lastAssistant?.activities?.[0]?.title).toContain('Upstream context: Source');
@@ -1141,5 +1158,293 @@ describe('DagEngine', () => {
     expect(driver.calls[4].prompt).toContain('重点评估性能开销');
     driver.calls[4].finish('c2 evaluated performance');
     await vi.waitFor(() => expect(council.status).toBe('done'));
+  });
+
+  it('sends delta-only prompts on resumed council rounds, accumulates token usage, and passes slim handoff downstream', async () => {
+    const lead = add('Council Lead', [member('m1', 'claude'), member('m2', 'codex')]);
+    const child = add('Worker', [member('w1', 'claude')]);
+    engine.updateNode(canvas, lead, { councilMode: 'debate', councilRounds: 2 });
+    engine.addEdge(canvas, lead.id, child.id);
+
+    engine.runNode(canvas, lead);
+    await calls(1);
+    driver.calls[0].finish('R1_PROPOSAL_UNIQUE_TOKEN', {
+      usage: { inputTokens: 1200, cachedInputTokens: 400, outputTokens: 300, costUsd: 0.005 },
+    });
+    await calls(2);
+    driver.calls[1].finish('R1_CRITIQUE_UNIQUE_TOKEN', {
+      usage: { inputTokens: 1500, cachedInputTokens: 800, outputTokens: 250, costUsd: 0.004 },
+    });
+    await calls(3);
+    // Round 2 warm delta for m1 must include m2's critique, must NOT re-send m1's own R1 proposal or full base prompt!
+    expect(driver.calls[2].prompt).toContain('R1_CRITIQUE_UNIQUE_TOKEN');
+    expect(driver.calls[2].prompt).not.toContain('R1_PROPOSAL_UNIQUE_TOKEN');
+    expect(driver.calls[2].coldPrompt).toContain('R1_PROPOSAL_UNIQUE_TOKEN');
+    driver.calls[2].finish('R2_REFINED_PROPOSAL', {
+      usage: { inputTokens: 600, cachedInputTokens: 500, outputTokens: 180 },
+    });
+    await calls(4);
+    driver.calls[3].finish('R2_FINAL_SYNTHESIS_ONLY', {
+      usage: { inputTokens: 700, cachedInputTokens: 550, outputTokens: 200 },
+    });
+
+    // Downstream Worker automatically starts and receives slimmed handoff (R2_FINAL_SYNTHESIS_ONLY), NOT R2_REFINED_PROPOSAL
+    await calls(5);
+    expect(driver.calls[4].prompt).toContain('R2_FINAL_SYNTHESIS_ONLY');
+    expect(driver.calls[4].prompt).not.toContain('R2_REFINED_PROPOSAL');
+    driver.calls[4].finish('Worker done');
+    await vi.waitFor(() => expect(child.status).toBe('done'));
+
+    expect(lead.usage).toEqual({
+      inputTokens: 4000,
+      cachedInputTokens: 2250,
+      outputTokens: 930,
+      costUsd: 0.009,
+    });
+  });
+
+  it('runs opt-in early-consensus ratification vote with unanimous single-veto + 1 bounded self-revision, and skips voting on final default round', async () => {
+    const store = new CanvasStore(dir);
+    let voteThreshold: 'unanimous' | 'majority' = 'unanimous';
+    const votingEngine = new DagEngine(store, driver, (event) => events.push(structuredClone(event)), () => ({
+      ...defaultSettings(dir),
+      autoCascadeDownstream: false,
+      debateEarlyConsensus: true,
+      debateConsensusVote: true,
+      debateVoteThreshold: voteThreshold,
+    }));
+    const vCanvas = store.create({ name: 'Vote Canvas', workspaceDir: dir });
+
+    // 1. Unanimous single-veto: 1 of 2 voters rejects -> triggers ONE forced-pass self-revision by converger (m3)
+    const c1 = votingEngine.addNode(vCanvas, {
+      position: { x: 0, y: 0 },
+      title: 'Unanimous Council',
+      prompt: 'Design billing engine',
+      members: [member('m1', 'claude'), member('m2', 'codex'), member('m3', 'gemini')],
+      useWorktree: false,
+    });
+    votingEngine.updateNode(vCanvas, c1, { councilMode: 'debate', councilRounds: 3 });
+    votingEngine.runNode(vCanvas, c1);
+
+    await calls(1);
+    driver.calls[0].finish('m1 initial design');
+    await calls(2);
+    driver.calls[1].finish('m2 agrees [CONSENSUS]');
+    await calls(3);
+    expect(driver.calls[2].prompt).toContain('All prior reviewers signaled consensus');
+    driver.calls[2].finish('m3 converged summary [CONSENSUS]');
+
+    // Parallel read-only ratification votes from m1 and m2
+    await calls(5);
+    const voteCalls = driver.calls.slice(3, 5);
+    expect(voteCalls.map((c) => c.member.id).sort()).toEqual(['m1', 'm2']);
+    expect(voteCalls.every((c) => c.permissionMode === 'plan')).toBe(true);
+    voteCalls.find((c) => c.member.id === 'm1')!.finish('[APPROVE] Looks clean.');
+    voteCalls.find((c) => c.member.id === 'm2')!.finish('[REJECT] Missing idempotency key on retries.');
+
+    // Single veto triggers ONE bounded self-revision by m3, then force-passes with NO 2nd vote
+    await calls(6);
+    expect(driver.calls[5].member.id).toBe('m3');
+    expect(driver.calls[5].prompt).toContain('Missing idempotency key on retries.');
+    driver.calls[5].finish('m3 final revised solution with idempotency key');
+    await vi.waitFor(() => expect(c1.status).toBe('done'));
+    expect(driver.calls).toHaveLength(6);
+    expect(c1.handoffOutput).toBe('m3 final revised solution with idempotency key');
+    expect(c1.messages.filter((m) => m.vote === 'approve')).toHaveLength(1);
+    expect(c1.messages.filter((m) => m.vote === 'reject')).toHaveLength(1);
+
+    // 2. Majority threshold: 2 of 3 voters approve, 1 rejects -> passes directly without revision!
+    voteThreshold = 'majority';
+    const c2 = votingEngine.addNode(vCanvas, {
+      position: { x: 0, y: 0 },
+      title: 'Majority Council',
+      prompt: 'Design cache layer',
+      members: [member('a1'), member('a2'), member('a3'), member('a4')],
+      useWorktree: false,
+    });
+    votingEngine.updateNode(vCanvas, c2, { councilMode: 'debate', councilRounds: 3 });
+    votingEngine.runNode(vCanvas, c2);
+    const base = driver.calls.length;
+    await calls(base + 1); driver.calls[base].finish('a1 proposal');
+    await calls(base + 2); driver.calls[base + 1].finish('a2 ok [CONSENSUS]');
+    await calls(base + 3); driver.calls[base + 2].finish('a3 ok [CONSENSUS]');
+    await calls(base + 4); driver.calls[base + 3].finish('a4 converged cache plan [CONSENSUS]');
+
+    await calls(base + 7);
+    driver.calls[base + 4].finish('[APPROVE]');
+    driver.calls[base + 5].finish('[APPROVE]');
+    driver.calls[base + 6].finish('[REJECT] Minor naming nit.');
+    await vi.waitFor(() => expect(c2.status).toBe('done'));
+    // Passed by 2/3 majority -> NO extra revision call!
+    expect(driver.calls).toHaveLength(base + 7);
+    expect(c2.handoffOutput).toBe('a4 converged cache plan');
+
+    // 3. Normal final round (round === rounds, no early consensus): NO vote at all!
+    const c3 = votingEngine.addNode(vCanvas, {
+      position: { x: 0, y: 0 },
+      title: 'Default End Council',
+      prompt: '1-round debate',
+      members: [member('d1'), member('d2')],
+      useWorktree: false,
+    });
+    votingEngine.updateNode(vCanvas, c3, { councilMode: 'debate', councilRounds: 1 });
+    votingEngine.runNode(vCanvas, c3);
+    const base3 = driver.calls.length;
+    await calls(base3 + 1); driver.calls[base3].finish('d1 output');
+    await calls(base3 + 2); driver.calls[base3 + 1].finish('d2 final synthesis');
+    await vi.waitFor(() => expect(c3.status).toBe('done'));
+    expect(driver.calls).toHaveLength(base3 + 2);
+
+    await votingEngine.close();
+  });
+
+  it('inlines text attachments, forwards image attachments to drivers, and preserves attachments in queued chats', async () => {
+    const specAtt = saveCanvasAttachment(dir, canvas.id, {
+      name: 'spec.md',
+      mimeType: 'text/markdown',
+      dataBase64: Buffer.from('# Auth Spec\nUse PKCE flow.').toString('base64'),
+    });
+    const imgAtt = saveCanvasAttachment(dir, canvas.id, {
+      name: 'mockup.png',
+      mimeType: 'image/png',
+      dataBase64: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64'),
+    });
+
+    // 1. Attachment-only initial node run (empty prompt text allowed when promptAttachments exist)
+    const node = engine.addNode(canvas, {
+      position: { x: 0, y: 0 },
+      title: 'Untitled Node',
+      prompt: '',
+      members: [member('m1', 'codex')],
+      useWorktree: false,
+    });
+    engine.updateNode(canvas, node, { promptAttachments: [specAtt, imgAtt] });
+    engine.runNode(canvas, node);
+    await calls(1);
+    expect(driver.calls[0].prompt).toContain('<attached_files count="2">');
+    expect(driver.calls[0].prompt).toContain('Use PKCE flow.');
+    expect(driver.calls[0].prompt).toContain('mockup.png');
+    expect(driver.calls[0].attachments?.map((a) => a.name)).toEqual(['spec.md', 'mockup.png']);
+
+    // 2. Mid-run queued chat carrying a new attachment drains cleanly with attachment intact
+    const logAtt = saveCanvasAttachment(dir, canvas.id, {
+      name: 'error.log',
+      mimeType: 'text/plain',
+      dataBase64: Buffer.from('TypeError: undefined is not a function').toString('base64'),
+    });
+    const queued = await engine.chat(canvas, node, {
+      message: 'Also check this log',
+      attachments: [logAtt],
+      mode: 'queue',
+    });
+    expect(queued.queued).toBe(true);
+    expect(node.queuedMessages?.[0]?.attachments?.[0]?.name).toBe('error.log');
+
+    driver.calls[0].finish('Initial analysis done.');
+    await calls(2);
+    expect(driver.calls[1].prompt).toContain('Also check this log');
+    expect(driver.calls[1].prompt).toContain('TypeError: undefined is not a function');
+    expect(driver.calls[1].attachments?.map((a) => a.name)).toEqual(['error.log']);
+    const userMsg = node.messages.find((m) => m.role === 'user');
+    expect(userMsg?.attachments?.[0]?.name).toBe('error.log');
+
+    driver.calls[1].finish('Log analyzed.');
+    await vi.waitFor(() => expect(node.status).toBe('done'));
+  });
+
+  it('fixes audit P0/P1 cases: round>=2 early-consensus delegations, no warm upstream re-send, no double XML escaping, and vote abstention resilience', async () => {
+    // 1. Upstream parent -> Council (3R, early consensus ON, vote OFF) -> 2 children (delegation)
+    const parent = add('Parent', [member('p1')]);
+    const council = add('Council', [member('m1', 'claude'), member('m2', 'codex')]);
+    const childA = add('Child A', [member('ca')]);
+    const childB = add('Child B', [member('cb')]);
+    engine.updateNode(canvas, council, { councilMode: 'debate', councilRounds: 3 });
+    engine.addEdge(canvas, parent.id, council.id);
+    engine.addEdge(canvas, council.id, childA.id);
+    engine.addEdge(canvas, council.id, childB.id);
+
+    engine.runNode(canvas, parent);
+    await calls(1);
+    driver.calls[0].finish('UNIQUE_UPSTREAM_PAYLOAD_999');
+
+    // Round 1 of council
+    await calls(2);
+    expect(driver.calls[1].prompt).toContain('UNIQUE_UPSTREAM_PAYLOAD_999');
+    // Queue an attachment containing '&' mid-council to verify NO double XML escaping
+    const codeAtt = saveCanvasAttachment(dir, canvas.id, {
+      name: 'check.ts',
+      mimeType: 'text/plain',
+      dataBase64: Buffer.from('if (a && b) return true;').toString('base64'),
+    });
+    await engine.chat(canvas, council, { message: 'Check logic', attachments: [codeAtt], mode: 'queue' });
+    driver.calls[1].finish('R1 opener proposal');
+
+    await calls(3);
+    expect(driver.calls[2].prompt).toContain('<attached_files count="1">');
+    expect(driver.calls[2].prompt).toContain('if (a &amp;&amp; b) return true;');
+    expect(driver.calls[2].prompt).not.toContain('&amp;amp;');
+    expect(driver.calls[2].prompt).not.toContain('&lt;attached_files');
+    driver.calls[2].finish('R1 critique: needs adjustment');
+
+    // Round 2 (warm resume): must NOT re-send UNIQUE_UPSTREAM_PAYLOAD_999 AND MUST include <downstream_nodes> + <rework_protocol>!
+    await calls(4);
+    expect(driver.calls[3].prompt).not.toContain('UNIQUE_UPSTREAM_PAYLOAD_999');
+    expect(driver.calls[3].prompt).toContain('<downstream_nodes>');
+    expect(driver.calls[3].prompt).toContain('<rework_protocol>');
+    driver.calls[3].finish('R2 converged plan\n<delegate to="Child A">Build A</delegate>\n<delegate to="Child B">Build B</delegate>');
+
+    await calls(5);
+    expect(driver.calls[4].prompt).not.toContain('UNIQUE_UPSTREAM_PAYLOAD_999');
+    driver.calls[4].finish('Agreed! [CONSENSUS]');
+
+    // Early consensus landed at round 2 with vote OFF -> delegatedTasks MUST be populated!
+    await vi.waitFor(() => expect(council.status).toBe('done'));
+    expect(council.delegatedTasks?.[childA.id]).toBe('Build A');
+    expect(council.delegatedTasks?.[childB.id]).toBe('Build B');
+
+    // Finish auto-cascaded children cleanly
+    await calls(7);
+    driver.calls[5].finish('A done');
+    driver.calls[6].finish('B done');
+    await vi.waitFor(() => {
+      expect(childA.status).toBe('done');
+      expect(childB.status).toBe('done');
+    });
+
+    // 2. Ratification vote resilience: if one voter throws (e.g. Plan mode unsupported), abstain gracefully instead of failing run
+    const vStore = new CanvasStore(dir);
+    const vEngine = new DagEngine(vStore, driver, () => {}, () => ({
+      ...defaultSettings(dir),
+      autoCascadeDownstream: false,
+      debateEarlyConsensus: true,
+      debateConsensusVote: true,
+      debateVoteThreshold: 'unanimous',
+    }));
+    const vCanvas = vStore.create({ name: 'Vote Resilience', workspaceDir: dir });
+    const vc = vEngine.addNode(vCanvas, {
+      position: { x: 0, y: 0 },
+      title: 'Resilient Council',
+      prompt: 'Plan API',
+      members: [member('v1'), member('v2'), member('v3')],
+      useWorktree: false,
+    });
+    vEngine.updateNode(vCanvas, vc, { councilMode: 'debate', councilRounds: 3 });
+    vEngine.runNode(vCanvas, vc);
+
+    const b = driver.calls.length;
+    await calls(b + 1); driver.calls[b].finish('v1 proposal');
+    await calls(b + 2); driver.calls[b + 1].finish('v2 ok [CONSENSUS]');
+    await calls(b + 3); driver.calls[b + 2].finish('v3 converged [CONSENSUS]');
+
+    // 2 parallel votes: v1 fails (Plan mode unsupported), v2 approves -> v1 abstains, vote passes cleanly!
+    await calls(b + 5);
+    driver.calls[b + 3].fail(new Error('This ACP provider did not enable Plan mode.'));
+    driver.calls[b + 4].finish('No reason to [REJECT]; looks solid. [APPROVE]');
+
+    await vi.waitFor(() => expect(vc.status).toBe('done'));
+    expect(vc.errorMessage).toBeUndefined();
+    expect(vc.messages.some((m) => m.role === 'system' && m.content.includes('abstained'))).toBe(true);
+    expect(vc.messages.some((m) => m.memberId === 'v2' && m.vote === 'approve')).toBe(true);
+    await vEngine.close();
   });
 });

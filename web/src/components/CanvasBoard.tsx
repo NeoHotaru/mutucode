@@ -33,7 +33,7 @@ import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
 import { useSettings } from '../settings';
 import { useTheme } from '../theme';
-import { errorText } from '../util';
+import { errorText, formatUsageParts, sumUsage } from '../util';
 import { useToast } from './Toast';
 import { AgentNodeCard, NodeCardContext } from './AgentNodeCard';
 import type { MeshFlowNode, NodeCardActions, UpstreamProgress } from './AgentNodeCard';
@@ -956,6 +956,9 @@ function Board({
     return '#52525b';
   }, []);
 
+  const canvasUsage = useMemo(() => sumUsage(canvas.nodes.map((n) => n.usage)), [canvas.nodes]);
+  const canvasUsageParts = useMemo(() => (canvasUsage ? formatUsageParts(canvasUsage) : null), [canvasUsage]);
+
   return (
     <div className="flex h-full min-h-0 flex-col bg-[var(--background)]">
       {/* Unified 40px Workbench Header */}
@@ -969,6 +972,14 @@ function Board({
             <span className="ml-1.5 inline-flex items-center gap-1 font-mono text-[11px] text-[var(--success)]">
               <span className="h-1.5 w-1.5 rounded-full bg-[var(--success)] animate-pulse" />
               {t('runningCount', { n: runningCount })}
+            </span>
+          )}
+          {canvasUsageParts && (
+            <span
+              title={canvasUsageParts.tooltip}
+              className="ml-1.5 hidden rounded bg-[var(--secondary)] px-1.5 py-0.5 font-mono text-[10.5px] tabular-nums text-[var(--muted-foreground)] lg:inline-flex"
+            >
+              {canvasUsageParts.compact}
             </span>
           )}
           {selectedCount > 0 && (

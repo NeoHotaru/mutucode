@@ -6,7 +6,7 @@ import { Check, ChevronDown, GitBranch, Lock, Merge, Pencil, Play, Plus, Square,
 import type { CanvasNodeData, DetectedProvider, NodeStatus, PermissionMode, ProviderId } from '../../../shared/types';
 import { useI18n } from '../i18n';
 import { cn } from '../lib/cn';
-import { STATUS_KEY, formatElapsed, tail, useNow } from '../util';
+import { STATUS_KEY, formatElapsed, formatTokens, formatUsageParts, tail, useNow } from '../util';
 import { ModelPickerPopover } from './ModelPickerPopover';
 import { PermissionPicker } from './PermissionPicker';
 import { ProviderIcon, ProviderStack } from './ProviderIcon';
@@ -447,6 +447,14 @@ function AgentNodeCardImpl({ data, selected }: NodeProps<MeshFlowNode>) {
                 onChange={(mode) => ctx.setNodePermission(n.id, mode)}
               />
             </div>
+            {n.usage && (() => {
+              const u = formatUsageParts(n.usage);
+              return (
+                <span title={u.tooltip} className="tabular-nums opacity-85">
+                  {formatTokens(n.usage.inputTokens + n.usage.outputTokens)}
+                </span>
+              );
+            })()}
             {elapsed && <span className="tabular-nums">{elapsed}</span>}
           </div>
         </div>

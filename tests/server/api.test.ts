@@ -396,6 +396,100 @@ describe('NodeMesh API and WebSocket', () => {
     expect(Array.isArray(extRes.body.skills)).toBe(true);
   });
 
+  it('uploads canvas attachments safely, serves image previews, rejects spoofed paths, and cleans up on canvas delete', async () => {
+    const created = await request<{ canvas: CanvasDocument }>('POST', '/canvases', { name: 'Upload Test', workspaceDir: dir });
+    expect(created.status).toBe(201);
+    const canvasId = created.body.canvas.id;
+
+    // 1. Upload PNG image -> kind='image' + servable previewUrl
+    const pngBuf = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+    const upImg = await request<{ attachment: { id: string; name: string; kind: string; path: string; previewUrl?: string; size: number } }>(
+      'POST',
+      `/canvases/${canvasId}/attachments`,
+      { name: '../evil/screen.png', mimeType: 'image/png', dataBase64: pngBuf.toString('base64') },
+    );
+    expect(upImg.status).toBe(201);
+    expect(upImg.body.attachment.name).toBe('screen.png');
+    expect(upImg.body.attachment.kind).toBe('image');
+    expect(upImg.body.attachment.previewUrl).toMatch(/^\/api\/media\?path=/);
+    const previewRes = await fetch(`${base}${upImg.body.attachment.previewUrl}`);
+    expect(previewRes.status).toBe(200);
+    expect(previewRes.headers.get('content-type')).toBe('image/png');
+
+    // 2. Upload SVG -> treated safely as 'text' (no previewUrl)
+    const upSvg = await request<{ attachment: { kind: string; previewUrl?: string } }>(
+      'POST',
+      `/canvases/${canvasId}/attachments`,
+      { name: 'diagram.svg', mimeType: 'image/svg+xml', dataBase64: Buffer.from('<svg></svg>').toString('base64') },
+    );
+    expect(upSvg.status).toBe(201);
+    expect(upSvg.body.attachment.kind).toBe('text');
+    expect(upSvg.body.attachment.previewUrl).toBeUndefined();
+
+    // 2b. Comma in filename is stripped (Codex -i splits on ','), and plain text disguised as .png is NOT classified as image
+    const upComma = await request<{ attachment: { id: string; name: string; kind: string; path: string } }>(
+      'POST',
+      `/canvases/${canvasId}/attachments`,
+      { name: 'shot, 2026 & v1.png', mimeType: 'image/png', dataBase64: pngBuf.toString('base64') },
+    );
+    expect(upComma.status).toBe(201);
+    expect(upComma.body.attachment.id).toMatch(/^[A-Za-z0-9]{12}$/);
+    expect(upComma.body.attachment.name).not.toContain(',');
+    expect(upComma.body.attachment.name).not.toContain('&');
+    expect(upComma.body.attachment.kind).toBe('image');
+
+    const upFakePng = await request<{ attachment: { kind: string; previewUrl?: string } }>(
+      'POST',
+      `/canvases/${canvasId}/attachments`,
+      { name: 'spoofed.png', mimeType: 'image/png', dataBase64: Buffer.from('just plain text').toString('base64') },
+    );
+    expect(upFakePng.status).toBe(201);
+    expect(upFakePng.body.attachment.kind).toBe('text');
+    expect(upFakePng.body.attachment.previewUrl).toBeUndefined();
+
+    // 3. Create node, reject spoofed arbitrary local path in /chat & PATCH /nodes/:nodeId
+    const nodeRes = await request<{ node: { id: string } }>('POST', `/canvases/${canvasId}/nodes`, {
+      position: { x: 0, y: 0 },
+      members: [{ id: 'm1', provider: 'claude', model: 'sonnet', label: 'Claude' }],
+      prompt: 'Inspect',
+    });
+    const nodeId = nodeRes.body.node.id;
+    const secretFile = join(dir, 'outside-secret.txt');
+    await writeFile(secretFile, 'TOP_SECRET_VALUE', 'utf8');
+
+    const spoofChat = await request('POST', `/canvases/${canvasId}/nodes/${nodeId}/chat`, {
+      message: 'read this',
+      attachments: [{ id: 'x1', name: 'outside-secret.txt', mimeType: 'text/plain', size: 16, kind: 'text', path: secretFile }],
+    });
+    expect(spoofChat.status).toBe(400);
+
+    const spoofPatch = await request('PATCH', `/canvases/${canvasId}/nodes/${nodeId}`, {
+      promptAttachments: [{ id: 'x1', name: 'outside-secret.txt', mimeType: 'text/plain', size: 16, kind: 'text', path: secretFile }],
+    });
+    expect(spoofPatch.status).toBe(400);
+
+    // 4. Valid attachment-only chat (empty message text) succeeds
+    const validChat = await request('POST', `/canvases/${canvasId}/nodes/${nodeId}/chat`, {
+      message: '',
+      attachments: [upImg.body.attachment],
+    });
+    expect(validChat.status).toBe(200);
+    await vi.waitFor(() => expect(executions.length).toBeGreaterThanOrEqual(1));
+    expect(executions.at(-1)?.prompt).toContain('<attached_files count="1">');
+    expect(executions.at(-1)?.prompt).toContain('screen.png');
+    await vi.waitFor(async () => {
+      const c = await request<{ canvas: CanvasDocument }>('GET', `/canvases/${canvasId}`);
+      expect(c.body.canvas.nodes.find((n) => n.id === nodeId)?.status).toBe('done');
+    });
+
+    // 5. Deleting canvas removes uploaded file from disk
+    const uploadedPath = upImg.body.attachment.path;
+    const del = await request('DELETE', `/canvases/${canvasId}`);
+    expect(del.status).toBe(200);
+    const afterDel = await fetch(`${base}/api/media?path=${encodeURIComponent(uploadedPath)}`);
+    expect(afterDel.status).toBe(404);
+  });
+
   it('enforces strict UI Origin/CORS allowlist, blocks cross-site GETs, rejects git pathspec magic, and validates CLI identifiers', async () => {
     // Untrusted localhost dev server (e.g. PreviewPane on port 3000) must be rejected
     const rogueOrigin = await fetch(`${base}/api/canvases`, { headers: { Origin: 'http://localhost:3000' } });

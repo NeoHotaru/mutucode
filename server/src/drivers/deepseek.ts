@@ -3,7 +3,7 @@ import { createHmac, randomBytes, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, type FileHandle } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import type { ActivityKind, PermissionMode, ProviderModelOption, ToolActivity } from '../../../shared/types';
+import type { ActivityKind, PermissionMode, ProviderModelOption, TokenUsage, ToolActivity } from '../../../shared/types';
 import { assertRealPathInside, listWorkspaceFiles, resolveInside } from '../workspace';
 import { recordProviderDiagnostic } from './diagnostics';
 import { childEnvironment, killProcessTree, windowsPowerShell } from './process';
@@ -24,16 +24,97 @@ interface ChatMessage {
 }
 
 const sessions = new Map<string, { scope: string; messages: ChatMessage[] }>();
+const noStreamOptionsBases = new Set<string>();
 const credentialScopeKey = randomBytes(32);
 const MAX_SESSIONS = 40;
 const MAX_TOOL_ROUNDS = 16;
+const MAX_SAVED_SESSION_TOKENS = 60_000;
+const EPOCH_COMPACT_TOKENS = 85_000;
+const MAX_TOOL_OUTPUT_CHARS = 24_000;
 
-function saveSession(id: string, scope: string, messages: ChatMessage[]): void {
+function estimateTextTokens(text: string): number {
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) < 128) ascii += 1;
+    else nonAscii += 1;
+  }
+  return Math.ceil(ascii / 3.5 + nonAscii * 1.3);
+}
+
+function estimateMessageTokens(m: ChatMessage): number {
+  let tokens = 8;
+  if (m.content) tokens += estimateTextTokens(m.content);
+  if (m.reasoning_content) tokens += estimateTextTokens(m.reasoning_content);
+  if (m.tool_calls) {
+    for (const tc of m.tool_calls) {
+      tokens += estimateTextTokens(tc.function.name) + estimateTextTokens(tc.function.arguments) + 8;
+    }
+  }
+  return tokens;
+}
+
+function estimateHistoryTokens(messages: ChatMessage[]): number {
+  let total = 0;
+  for (const m of messages) total += estimateMessageTokens(m);
+  return total;
+}
+
+/**
+ * Persist DeepSeek session safely:
+ * - Pins system prompt at index 0 AND the initial user task turn so warm deltas never lose task/attachment context
+ * - Strips reasoning_content from completed turns (prevents HTTP 400 on resume & saves memory)
+ * - Trims oldest intermediate turns strictly on `user` message boundaries so tool_calls/tool pairs are never orphaned
+ * - Returns false if the session still cannot fit without losing the initial task (caller should start fresh next turn)
+ */
+function saveSession(id: string, scope: string, messages: ChatMessage[]): boolean {
   if (sessions.size >= MAX_SESSIONS && !sessions.has(id)) {
     const oldest = sessions.keys().next().value;
     if (oldest) sessions.delete(oldest);
   }
-  sessions.set(id, { scope, messages: messages.slice(-60) });
+  const cleaned: ChatMessage[] = messages.map(({ reasoning_content: _rc, ...rest }) => rest);
+  const hasSystem = cleaned[0]?.role === 'system';
+  const sysHead = hasSystem ? [cleaned[0]] : [];
+  const rest = hasSystem ? cleaned.slice(1) : cleaned;
+  // Pin the initial user task message (and its immediate reply if we only have one turn)
+  const firstUserIdx = rest.findIndex((m) => m.role === 'user');
+  const pinnedTask = firstUserIdx >= 0 ? [rest[firstUserIdx]] : [];
+  let tail = firstUserIdx >= 0 ? rest.slice(firstUserIdx + 1) : rest;
+
+  while (estimateHistoryTokens([...sysHead, ...pinnedTask, ...tail]) > MAX_SAVED_SESSION_TOKENS) {
+    // Drop the oldest intermediate turn up to the next `user` boundary (preserving pinnedTask)
+    const nextUserIdx = tail.findIndex((m, idx) => idx > 0 && m.role === 'user');
+    if (nextUserIdx === -1) break;
+    tail = tail.slice(nextUserIdx);
+  }
+  const finalMsgs = [...sysHead, ...pinnedTask, ...tail];
+  if (estimateHistoryTokens(finalMsgs) > MAX_SAVED_SESSION_TOKENS * 1.25) {
+    sessions.delete(id);
+    return false;
+  }
+  sessions.set(id, { scope, messages: finalMsgs });
+  return true;
+}
+
+/** One-shot epoch compaction when a long tool loop approaches ~70% of 128k context window. */
+function compactHistoryEpoch(history: ChatMessage[]): void {
+  const toolIndices: number[] = [];
+  for (let i = 0; i < history.length; i += 1) {
+    if (history[i].role === 'tool' && (history[i].content?.length ?? 0) > 800) {
+      toolIndices.push(i);
+    }
+  }
+  // Keep the 2 most recent large tool outputs intact; stub all older ones in a single epoch
+  const toStub = toolIndices.slice(0, -2);
+  for (const idx of toStub) {
+    const text = history[idx].content ?? '';
+    const head = text.slice(0, 220).trimEnd();
+    const tail = text.slice(-140).trimStart();
+    history[idx] = {
+      ...history[idx],
+      content: `${head}\n[... compacted ${text.length} chars from earlier tool round ...]\n${tail}`,
+    };
+  }
 }
 
 function endpointUrl(baseUrl: string, path: string): string {
@@ -115,11 +196,15 @@ const READ_TOOLS = [
     type: 'function',
     function: {
       name: 'read_file',
-      description: 'Read a text file inside the workspace directory.',
+      description: 'Read a text file inside the workspace directory. Pass start_line and end_line (1-based, inclusive) for large files to save context.',
       parameters: {
         type: 'object',
         required: ['path'],
-        properties: { path: { type: 'string', description: 'Relative file path inside workspace' } },
+        properties: {
+          path: { type: 'string', description: 'Relative file path inside workspace' },
+          start_line: { type: 'integer', description: 'Optional 1-based start line (inclusive)' },
+          end_line: { type: 'integer', description: 'Optional 1-based end line (inclusive)' },
+        },
       },
     },
   },
@@ -375,11 +460,26 @@ async function executeTool(
 
   if (name === 'read_file') {
     const path = typeof args.path === 'string' ? args.path : '';
+    const startLine = typeof args.start_line === 'number' && Number.isInteger(args.start_line) && args.start_line > 0 ? args.start_line : undefined;
+    const endLine = typeof args.end_line === 'number' && Number.isInteger(args.end_line) && args.end_line > 0 ? args.end_line : undefined;
     const res = await withWorkspaceFile(cwd, path, 'read', signal, readToolFile);
+    if (res.binary) {
+      return { output: '(binary file)', kind: 'read', title: `Read: ${path}`, filePath: path };
+    }
+    let output = res.content;
+    if (startLine !== undefined || endLine !== undefined) {
+      const allLines = res.content.split(/\r?\n/);
+      const from = Math.max(1, startLine ?? 1);
+      const to = Math.min(allLines.length, endLine ?? allLines.length);
+      const slice = allLines.slice(from - 1, to).map((line, idx) => `${from + idx}: ${line}`).join('\n');
+      output = `Lines ${from}-${to} of ${allLines.length}:\n${slice}`;
+    } else if (res.truncated) {
+      output = `${res.content}\n[truncated at ${MAX_FILE_BYTES} bytes — pass start_line/end_line to inspect specific sections]`;
+    }
     return {
-      output: res.binary ? '(binary file)' : res.content,
+      output,
       kind: 'read',
-      title: `Read: ${path}`,
+      title: startLine || endLine ? `Read: ${path}:${startLine ?? 1}-${endLine ?? ''}` : `Read: ${path}`,
       filePath: path,
     };
   }
@@ -475,7 +575,8 @@ export async function runDeepSeekTurn(
         },
       ];
 
-  history.push({ role: 'user', content: prompt });
+  const effectivePrompt = resumed ? prompt : (request.coldPrompt ?? prompt);
+  history.push({ role: 'user', content: effectivePrompt });
 
   const rawEffort = (member.effort ?? '').trim().toLowerCase();
   const reasoningBody: Record<string, unknown> = {};
@@ -495,26 +596,44 @@ export async function runDeepSeekTurn(
     ...(permissionMode === 'full' ? [SHELL_TOOL] : [])];
   const startedMs = Date.now();
   let fullOutput = '';
+  let totalInputTokens = 0;
+  let totalCachedTokens = 0;
+  let totalOutputTokens = 0;
+  let sawUsage = false;
 
   try {
   for (let round = 0; round < MAX_TOOL_ROUNDS; round += 1) {
     signal.throwIfAborted();
-    const res = await fetch(endpointUrl(cfg.baseUrl, '/chat/completions'), {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${cfg.apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        model,
-        messages: history,
-        tools,
-        stream: true,
-        ...reasoningBody,
-      }),
-      redirect: 'error',
-      signal,
-    });
+    if (round > 0 && estimateHistoryTokens(history) > EPOCH_COMPACT_TOKENS) {
+      compactHistoryEpoch(history);
+    }
+    const postCompletions = (includeUsage: boolean) =>
+      fetch(endpointUrl(cfg.baseUrl, '/chat/completions'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          messages: history,
+          tools,
+          stream: true,
+          ...(includeUsage ? { stream_options: { include_usage: true } } : {}),
+          ...reasoningBody,
+        }),
+        redirect: 'error',
+        signal,
+      });
+
+    let includeStreamUsage = !noStreamOptionsBases.has(cfg.baseUrl);
+    let res = await postCompletions(includeStreamUsage);
+    if (res.status === 400 && includeStreamUsage) {
+      await res.body?.cancel();
+      noStreamOptionsBases.add(cfg.baseUrl);
+      includeStreamUsage = false;
+      res = await postCompletions(false);
+    }
 
     if (!res.ok || !res.body) {
       await res.body?.cancel();
@@ -568,11 +687,34 @@ export async function runDeepSeekTurn(
                 }>;
               };
             }>;
+            usage?: {
+              prompt_tokens?: number;
+              completion_tokens?: number;
+              prompt_cache_hit_tokens?: number;
+              prompt_cache_miss_tokens?: number;
+              prompt_tokens_details?: { cached_tokens?: number };
+            };
           };
           try {
             chunk = JSON.parse(payload);
           } catch {
             continue;
+          }
+          if (chunk.usage) {
+            const pTok = typeof chunk.usage.prompt_tokens === 'number' ? chunk.usage.prompt_tokens : 0;
+            const cTok = typeof chunk.usage.completion_tokens === 'number' ? chunk.usage.completion_tokens : 0;
+            const hitTok =
+              typeof chunk.usage.prompt_cache_hit_tokens === 'number'
+                ? chunk.usage.prompt_cache_hit_tokens
+                : typeof chunk.usage.prompt_tokens_details?.cached_tokens === 'number'
+                ? chunk.usage.prompt_tokens_details.cached_tokens
+                : 0;
+            if (pTok > 0 || cTok > 0) {
+              sawUsage = true;
+              totalInputTokens += pTok;
+              totalCachedTokens += hitTok;
+              totalOutputTokens += cTok;
+            }
           }
           const delta = chunk.choices?.[0]?.delta;
           if (!delta) continue;
@@ -630,8 +772,16 @@ export async function runDeepSeekTurn(
       ...(orderedTools.length > 0 ? { tool_calls: orderedTools } : {}),
     });
 
+    const turnUsage: TokenUsage | undefined = sawUsage
+      ? {
+          inputTokens: totalInputTokens,
+          outputTokens: totalOutputTokens,
+          ...(totalCachedTokens > 0 ? { cachedInputTokens: totalCachedTokens } : {}),
+        }
+      : undefined;
+
     if (orderedTools.length === 0) {
-      saveSession(sessionId, scope, history);
+      const persisted = saveSession(sessionId, scope, history);
       recordProviderDiagnostic({
         providerId: 'deepseek',
         protocol: 'api',
@@ -641,7 +791,12 @@ export async function runDeepSeekTurn(
         args: [`model=${model}`, ...(rawEffort ? [`effort=${rawEffort}`] : [])],
         stdoutTail: [`rounds=${round + 1}`, `outputChars=${fullOutput.length}`],
       });
-      return { sessionId, output: fullOutput };
+      return {
+        ...(persisted ? { sessionId } : {}),
+        output: fullOutput,
+        resumed: Boolean(resumed),
+        ...(turnUsage ? { usage: turnUsage } : {}),
+      };
     }
 
     // Execute requested tools sequentially and append tool responses for next turn
@@ -681,11 +836,16 @@ export async function runDeepSeekTurn(
         finishedAt: new Date().toISOString(),
       });
 
+      const toolContent =
+        result.output.length > MAX_TOOL_OUTPUT_CHARS
+          ? `${result.output.slice(0, MAX_TOOL_OUTPUT_CHARS)}\n[truncated: showing ${MAX_TOOL_OUTPUT_CHARS} of ${result.output.length} chars — pass start_line/end_line to read specific ranges]`
+          : result.output;
+
       history.push({
         role: 'tool',
         tool_call_id: tc.id,
         name: tc.function.name,
-        content: result.output.slice(0, 24_000),
+        content: toolContent,
       });
     }
 
@@ -695,7 +855,14 @@ export async function runDeepSeekTurn(
     }
   }
 
-  saveSession(sessionId, scope, history);
+  const persisted = saveSession(sessionId, scope, history);
+  const finalUsage: TokenUsage | undefined = sawUsage
+    ? {
+        inputTokens: totalInputTokens,
+        outputTokens: totalOutputTokens,
+        ...(totalCachedTokens > 0 ? { cachedInputTokens: totalCachedTokens } : {}),
+      }
+    : undefined;
   recordProviderDiagnostic({
     providerId: 'deepseek',
     protocol: 'api',
@@ -705,7 +872,12 @@ export async function runDeepSeekTurn(
     args: [`model=${model}`, ...(rawEffort ? [`effort=${rawEffort}`] : [])],
     stdoutTail: [`maxToolRoundsReached`, `outputChars=${fullOutput.length}`],
   });
-  return { sessionId, output: fullOutput };
+  return {
+    ...(persisted ? { sessionId } : {}),
+    output: fullOutput,
+    resumed: Boolean(resumed),
+    ...(finalUsage ? { usage: finalUsage } : {}),
+  };
   } catch (err) {
     recordProviderDiagnostic({
       providerId: 'deepseek',

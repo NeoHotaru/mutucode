@@ -1,6 +1,6 @@
 import { createInterface } from 'node:readline';
-import { lstat } from 'node:fs/promises';
-import type { ActivityKind, ActivityStatus, PermissionMode, ToolActivity } from '../../../shared/types';
+import { lstat, readFile } from 'node:fs/promises';
+import type { ActivityKind, ActivityStatus, PermissionMode, TokenUsage, ToolActivity } from '../../../shared/types';
 import { assertRealPathInside, resolveInside } from '../workspace';
 import { recordProviderDiagnostic } from './diagnostics';
 import { killProcessTree, spawnProvider } from './process';
@@ -206,7 +206,8 @@ export async function runAcpTurn(
   };
 
   const handleNotification = (msg: JsonRpcMessage) => {
-    if (msg.method !== 'session/update') return;
+    // Gate on prompting so ACP session/load history replay never pollutes the new turn's output or transcript.
+    if (!prompting || msg.method !== 'session/update') return;
     const params = asRecord(msg.params);
     const update = asRecord(params?.update) ?? params;
     if (!update) return;
@@ -355,10 +356,12 @@ export async function runAcpTurn(
     const canLoad = Boolean(agentCaps?.loadSession);
 
     let activeSessionId: string | undefined;
+    let didResume = false;
     if (sessionId && canLoad) {
       try {
         await rpc('session/load', { sessionId, cwd, mcpServers: [] });
         activeSessionId = sessionId;
+        didResume = true;
       } catch {
         activeSessionId = undefined;
       }
@@ -383,16 +386,60 @@ export async function runAcpTurn(
       }
     }
 
+    const effectivePrompt = didResume ? prompt : (request.coldPrompt ?? prompt);
+    const promptCaps = asRecord(agentCaps?.promptCapabilities);
+    const promptBlocks: Array<Record<string, unknown>> = [{ type: 'text', text: effectivePrompt }];
+    if (promptCaps?.image && request.attachments?.length) {
+      for (const att of request.attachments) {
+        if (att.kind !== 'image') continue;
+        try {
+          const buf = await readFile(att.path);
+          if (buf.length > 12 * 1024 * 1024) continue;
+          promptBlocks.push({
+            type: 'image',
+            data: buf.toString('base64'),
+            mimeType: att.mimeType,
+          });
+        } catch {
+          // Best-effort: fallback path is still included in <attached_files>
+        }
+      }
+    }
     // Prompt turns can take many minutes; timeout is enforced by DagEngine's nodeTimeoutMinutes & AbortSignal.
     prompting = true;
-    await rpc(
+    const promptRes = await rpc(
       'session/prompt',
       {
         sessionId,
-        prompt: [{ type: 'text', text: prompt }],
+        prompt: promptBlocks,
       },
       60 * 60 * 1000,
     );
+
+    const rawUsage = asRecord(promptRes.usage);
+    const inTok = typeof rawUsage?.inputTokens === 'number'
+      ? rawUsage.inputTokens
+      : typeof rawUsage?.input_tokens === 'number'
+      ? rawUsage.input_tokens
+      : undefined;
+    const outTok = typeof rawUsage?.outputTokens === 'number'
+      ? rawUsage.outputTokens
+      : typeof rawUsage?.output_tokens === 'number'
+      ? rawUsage.output_tokens
+      : undefined;
+    const cachedTok = typeof rawUsage?.cachedInputTokens === 'number'
+      ? rawUsage.cachedInputTokens
+      : typeof rawUsage?.cached_input_tokens === 'number'
+      ? rawUsage.cached_input_tokens
+      : undefined;
+    const usage: TokenUsage | undefined =
+      inTok !== undefined || outTok !== undefined
+        ? {
+            inputTokens: inTok ?? 0,
+            outputTokens: outTok ?? 0,
+            ...(cachedTok !== undefined && cachedTok > 0 ? { cachedInputTokens: cachedTok } : {}),
+          }
+        : undefined;
 
     finishThinking();
     if (fatalError) throw fatalError;
@@ -408,7 +455,11 @@ export async function runAcpTurn(
       stdoutTail: stdoutLines,
       stderrTail: stderr.split('\n'),
     });
-    return { sessionId };
+    return {
+      sessionId: canLoad ? sessionId : undefined,
+      resumed: didResume,
+      ...(usage ? { usage } : {}),
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const fullMsg = stderr.trim() && !msg.includes(stderr.trim()) ? `${msg}\n${stderr.trim()}` : msg;
